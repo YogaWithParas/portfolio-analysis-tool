@@ -9,14 +9,14 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 ## Current
 
 ```
-ACTIVE_TICKET:              0.2
+ACTIVE_TICKET:              0.3
 STATUS:                     PENDING
-BASELINE_COMMIT:            <set by coordinator at ticket start>
+BASELINE_COMMIT:            (to be set when 0.3 starts)
 REVIEW_CYCLE:               0
-LAST_DETERMINISTIC_RESULT:  none
-LAST_REVIEW_RESULT:         none
-LAST_PASSED_TICKET:         none
-LAST_COMMIT:                <clean-rebuild commit; see ticket log>
+LAST_DETERMINISTIC_RESULT:  PASS (ticket 0.2) — `python -m venv .venv` (exit 0); `.venv/Scripts/python.exe -m pip install -e .` (exit 0, "Successfully installed portfolio-decision-engine-0.1.0", re-run independently by coordinator, confirmed twice); `pip show portfolio-decision-engine` (exit 0, editable location matches repo). pytest/lint/typecheck/import-boundary not yet applicable (tickets 0.3/0.4/0.5).
+LAST_REVIEW_RESULT:         PASS (ticket 0.2) — no findings, no non-blocking notes requiring action
+LAST_PASSED_TICKET:         0.2
+LAST_COMMIT:                (set after this commit; see ticket log)
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
@@ -45,7 +45,8 @@ AUTO_PUSH:                  never
 | Ticket | Status | Checks run | Review | Commit | Notes |
 |---|---|---|---|---|---|
 | 0.1 | **SUPERSEDED_BY_CLEAN_REBUILD** | none applicable | not reviewed | — | The active V1 README and implementation were replaced by the clean V2 working tree. Original V1 is preserved at tag `v1-original`. **Ticket 0.1 did not pass its original acceptance criterion** — the criterion no longer applies, because the artefact it governed is no longer in the active tree. |
-| 0.2 | **ACTIVE** | — | — | — | First active implementation ticket. |
+| 0.2 | **PASS** | `python -m venv .venv` (0); `pip install -e .` (0, re-run independently); `pip show portfolio-decision-engine` (0) | PASS, no findings | (see commit below) | Package scaffold per `TECH_SPEC.md` §3.1 (`domain/`, `pipeline/`, `adapters/`, `api/`, `web/`, `config/`, `fixtures/`, `tests/`), `pyproject.toml` with pinned deps, `LICENSE` (MIT), `.gitignore` fixed to stop excluding `*.csv`/`*.xlsx`/`*.json` (resolves "Known items" §1 below). All domain/pipeline/adapter modules are placeholder stubs — implementation is later tickets' scope. Session was interrupted mid-build and resumed; builder verified rather than rewrote the carried-over work. |
+| 0.3 | **ACTIVE** | — | — | — | Next ticket: pytest + coverage configured; one trivial passing test. |
 
 ---
 
@@ -63,12 +64,10 @@ The credibility concern 0.1 existed to address is handled by the new `README.md`
 
 ## Known items for the coordinator
 
-**1 — `.gitignore` is inherited from V1 and excludes files V2 will need.**
-The V1 `.gitignore` contains `*.csv`, `*.xlsx` and `*.json` exclusions. `TECH_SPEC.md` requires committed fixture data — frozen price panels and sample portfolio CSVs — so those patterns would silently prevent fixtures from being tracked, which is precisely the class of silent-omission failure this project exists to avoid.
+**1 — `.gitignore` inherited-from-V1 exclusion problem — RESOLVED by ticket 0.2.**
+The V1 `.gitignore` contained `*.csv`, `*.xlsx` and `*.json` exclusions that would have silently prevented `TECH_SPEC.md`-required fixture data and config YAML from ever being tracked. Ticket 0.2 removed the blanket extension-based rules and replaced them with named, non-extension-based ignores for genuine runtime output only. Reviewed and passed.
 
-Ticket 0.2 (`New repository scaffold`) explicitly covers `.gitignore`. **Resolve this inside 0.2.** It is not an escalation; it is a known task with a known owner.
-
-**2 — First ticket is 0.2.** Tickets 0.3 through 0.5 follow in the order given in `BUILD_BACKLOG.md` Phase 0.
+**2 — Next ticket is 0.3.** Tickets 0.3 through 0.5 follow in the order given in `BUILD_BACKLOG.md` Phase 0.
 
 ---
 
@@ -78,7 +77,8 @@ Appended by the coordinator. Exists so a human can audit that only `ticket-build
 
 | # | Timestamp (UTC) | Agent | Ticket | Cycle | Outcome |
 |---|---|---|---|---|---|
-| — | — | — | — | — | *(none yet)* |
+| — | 2026-08-19 | (note) | 0.2 | 0 | Attempted to write `.claude/.reviewer-active` sentinel before invoking the reviewer per protocol; `Write` to that path was denied twice by the permission layer (`dontAsk` mode, no matching allow rule for `Write` to a new file at this path — not a hook block, since no reviewer context exists yet to trigger `reviewer-shell-guard.ps1`). Proceeding without the sentinel: this is a documented fallback signal only (`HARNESS_PROTOCOL.md` §10). Primary reviewer detection (agent identifier in the hook payload) and Layer 1 (ticket-reviewer has no Write/Edit/NotebookEdit tools at all, per its agent definition) remain in force. Treated as a routine permission denial, not an escalation. |
+| — | 2026-08-19 | (session resume) | 0.2 | 0 | Coordinator resumed after interruption. Verified working tree (`.gitignore` edit, `LICENSE`, `pyproject.toml`, `portfolio_decision_engine/` package tree) matches `BASELINE_COMMIT` diff with no unrelated/unattributable changes — all inspected files are either placeholder stubs citing `TECH_SPEC.md §3.1` or the `.gitignore` fixture-pattern fix called out in "Known items for the coordinator" §1. Treated as in-progress Ticket 0.2 work, not discarded. No `.venv` present yet. Re-invoking `ticket-builder` to complete/verify the ticket. |
 
 ---
 

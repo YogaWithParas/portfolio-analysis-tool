@@ -238,13 +238,6 @@ fabric.properties
 # VS Code
 .vscode/
 
-# Local data files
-*.csv
-*.xlsx
-*.json
-!requirements.txt
-!package.json
-
 # Sensitive files - API keys and credentials
 **/credentials.json
 **/token.json
@@ -263,8 +256,29 @@ ehthumbs.db
 Thumbs.db
 
 # --- V2 (Portfolio Decision Engine) ---
-# Rules above are inherited from V1 and exclude *.json, *.csv and *.xlsx.
-# The harness configuration must be tracked. Ticket 0.2 replaces this
-# file properly, including the fixture-data patterns TECH_SPEC requires.
+
+# The harness configuration must be tracked.
 !.claude/
 !.claude/**
+
+# TECH_SPEC.md §3.1 requires committed fixture data (frozen price panels,
+# sample portfolio CSVs) under fixtures/, and committed YAML config under
+# config/. The V1 blanket "*.csv / *.xlsx / *.json" rules that used to sit
+# above this section would have silently prevented any of that from ever
+# being tracked -- exactly the class of silent-omission failure this
+# project exists to avoid (see IMPLEMENTATION_STATE.md "Known items for
+# the coordinator" §1) -- so those blanket rules have been removed rather
+# than patched with exceptions. Nothing below re-introduces an
+# extension-based rule; only concretely-named runtime output directories
+# are ignored.
+
+# Runtime-generated artifacts, not committed data. These are produced
+# fresh by running the application/tests locally, not authored fixtures:
+#   - adapters/cache.py: on-disk cache of fetched price data.
+#   - pipeline/context.py RunRecord: per-execution JSON run records.
+#     TECH_SPEC.md §11: "Run records to a mounted volume or ephemeral
+#     disk; loss is acceptable and stated."
+/run_records/
+/.cache/
+/data/cache/
+.claude/settings.local.json
