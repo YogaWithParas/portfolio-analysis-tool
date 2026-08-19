@@ -261,3 +261,10 @@ fabric.properties
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# --- V2 (Portfolio Decision Engine) ---
+# Rules above are inherited from V1 and exclude *.json, *.csv and *.xlsx.
+# The harness configuration must be tracked. Ticket 0.2 replaces this
+# file properly, including the fixture-data patterns TECH_SPEC requires.
+!.claude/
+!.claude/**

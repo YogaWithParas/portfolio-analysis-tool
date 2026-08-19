@@ -1,0 +1,33 @@
+{
+  "$comment": [
+    "Registers the reviewer shell guard as a PreToolUse hook.",
+    "The hook is registered project-wide but is INERT outside reviewer context:",
+    "it inspects the payload for a ticket-reviewer agent identifier, an active",
+    "sentinel file at .claude/.reviewer-active, or PDE_REVIEWER_ACTIVE=1, and",
+    "exits silently for the coordinator and the builder.",
+    "If 'pwsh' is not on PATH, change the command to 'powershell'.",
+    "Validate any change with:  pwsh -File .claude/hooks/reviewer-shell-guard.ps1 -SelfTest"
+  ],
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File \"$CLAUDE_PROJECT_DIR/.claude/hooks/reviewer-shell-guard.ps1\""
+          }
+        ]
+      },
+      {
+        "matcher": "Write|Edit|NotebookEdit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "pwsh -NoProfile -ExecutionPolicy Bypass -File \"$CLAUDE_PROJECT_DIR/.claude/hooks/reviewer-shell-guard.ps1\""
+          }
+        ]
+      }
+    ]
+  }
+}
