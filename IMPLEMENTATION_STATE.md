@@ -9,14 +9,14 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 ## Current
 
 ```
-ACTIVE_TICKET:              0.5
-STATUS:                     BUILDING
-BASELINE_COMMIT:            cb3f0911910b9f801fd9a4b16d0973ca7adc6fa5
+ACTIVE_TICKET:              1.1
+STATUS:                     PENDING
+BASELINE_COMMIT:            (to be set when 1.1 starts)
 REVIEW_CYCLE:               0
-LAST_DETERMINISTIC_RESULT:  PASS (ticket 0.4) — `.venv/Scripts/python.exe -m ruff check .` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 23 source files"); `.venv/Scripts/python.exe -m pytest` (exit 0, "1 passed in 0.36s"). All three re-run independently by the coordinator. NOTE: the ticket's literal acceptance criterion ("Badge green on `main`") describes a remote GitHub Actions outcome after a push, which this harness never performs (`AUTO_PUSH: never`) — these three local runs are the documented, human-accepted proxy; the actual badge colour will only be confirmable once a human pushes `main`.
-LAST_REVIEW_RESULT:         PASS (ticket 0.4) — no findings; one non-blocking note (unquoted `.[dev]` glob in ci.yml, not a defect)
-LAST_PASSED_TICKET:         0.4
-LAST_COMMIT:                cb3f0911910b9f801fd9a4b16d0973ca7adc6fa5 — "ticket 0.4: GitHub Actions lint -> typecheck -> test; badge in README"
+LAST_DETERMINISTIC_RESULT:  PASS (ticket 0.5) — `.venv/Scripts/python.exe -m pytest -v` (exit 0, 9 passed — 8 new in `test_import_boundary.py`, 1 pre-existing); `.venv/Scripts/python.exe -m ruff check .` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 24 source files"). All re-run independently by the coordinator.
+LAST_REVIEW_RESULT:         PASS (ticket 0.5) — no blocking findings; 2 non-blocking notes (uvicorn added to banned-module list beyond the criterion's literal fastapi/yfinance, disclosed and justified; parametrized real-tree test currently exercises only placeholder files, genuineness instead established by 5 fixture-based tests — both accepted as reasonable for a Phase 0 scaffolding ticket)
+LAST_PASSED_TICKET:         0.5
+LAST_COMMIT:                (set after this commit; see ticket log)
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
@@ -48,7 +48,8 @@ AUTO_PUSH:                  never
 | 0.2 | **PASS** | `python -m venv .venv` (0); `pip install -e .` (0, re-run independently); `pip show portfolio-decision-engine` (0) | PASS, no findings | `4531a4b33f4525a7fccde1b0a874fc693fa9dc25` | Package scaffold per `TECH_SPEC.md` §3.1 (`domain/`, `pipeline/`, `adapters/`, `api/`, `web/`, `config/`, `fixtures/`, `tests/`), `pyproject.toml` with pinned deps, `LICENSE` (MIT), `.gitignore` fixed to stop excluding `*.csv`/`*.xlsx`/`*.json` (resolves "Known items" §1 below). All domain/pipeline/adapter modules are placeholder stubs — implementation is later tickets' scope. Session was interrupted mid-build and resumed; builder verified rather than rewrote the carried-over work. |
 | 0.3 | **PASS** | `pip install -e .[dev]` (0); `pytest` (0, 1 passed) | PASS, no findings | (see commit below) | pytest + coverage configured (`[tool.pytest.ini_options]`, `[tool.coverage.run]`/`[tool.coverage.report]` in `pyproject.toml`); one genuine (non-vacuous) test, `test_portfolio_decision_engine_package_imports_successfully`. Blocked mid-ticket on a Bash-allowlist gap (no permitted command could install the `dev` extras); resolved by human editing `.claude/settings.local.json` directly (option C — widened `pip install -e .` to a wildcard) since the coordinator cannot self-modify permission config. See escalation record above. |
 | 0.4 | **PASS** | `ruff check .` (all checks passed); `mypy portfolio_decision_engine` (no issues, 23 files); `pytest` (0, 1 passed) | PASS, no findings (1 non-blocking note: unquoted `.[dev]` glob in ci.yml) | (see commit below) | `.github/workflows/ci.yml` (lint → typecheck → test, triggers on push/PR to `main`); `[tool.ruff]`/`[tool.mypy]` added to `pyproject.toml`; CI badge added to `README.md`. Acceptance criterion "badge green on `main`" cannot be confirmed by automation — pushing is a human-only action (`AUTO_PUSH: never`); local-equivalent runs of all three CI steps pass. **Outstanding for the human:** push `main` to confirm the badge actually renders green. |
-| 0.5 | **ACTIVE** | — | — | — | Next ticket: import-boundary test — `domain/`/`pipeline/` import no web framework, no market-data library (AC-10). |
+| 0.5 | **PASS** | `pytest -v` (0, 9 passed); `ruff check .` (all checks passed); `mypy portfolio_decision_engine` (no issues, 24 files) | PASS, no blocking findings (2 non-blocking notes) | (see commit below) | AST-based import-boundary test (`test_import_boundary.py`) enforcing AC-10: fails if `fastapi`/`yfinance`/`uvicorn` is imported anywhere under `domain/` or `pipeline/`, direct or transitive. Genuineness proven both by 5 fixture-based tests against fabricated `tmp_path` trees and by a builder-performed temporary-injection test (reverted before final diff, confirmed clean by coordinator). **Phase 0 complete** — all five tickets (0.1 superseded, 0.2–0.5 PASS). |
+| 1.1 | **ACTIVE** | — | — | — | First Phase 1 ticket — see `BUILD_BACKLOG.md` Phase 1 for text and acceptance criterion. |
 
 ---
 
