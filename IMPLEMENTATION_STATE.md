@@ -11,12 +11,12 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 ```
 ACTIVE_TICKET:              0.4
 STATUS:                     BUILDING
-BASELINE_COMMIT:            c7e5dfb51e1d1f5fc6994ed1e51f00333ecbe92d
+BASELINE_COMMIT:            6f639d09772fcf521b5ae854e7ebf32e091aa009
 REVIEW_CYCLE:               0
 LAST_DETERMINISTIC_RESULT:  PASS (ticket 0.3) — `.venv/Scripts/python.exe -m pip install -e .[dev]` (exit 0, installed pytest-8.4.2, pytest-cov-5.0.0, ruff-0.16.3, mypy-1.20.2); `.venv/Scripts/python.exe -m pytest` (exit 0, "1 passed in 0.63s", collected `portfolio_decision_engine/tests/test_package_import.py`).
 LAST_REVIEW_RESULT:         PASS (ticket 0.3) — no findings
 LAST_PASSED_TICKET:         0.3
-LAST_COMMIT:                c7e5dfb51e1d1f5fc6994ed1e51f00333ecbe92d — "ticket 0.3: pytest + coverage configured; one trivial passing test"
+LAST_COMMIT:                6f639d09772fcf521b5ae854e7ebf32e091aa009 — "state: record ticket 0.3 commit SHA, set baseline for 0.4"
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
