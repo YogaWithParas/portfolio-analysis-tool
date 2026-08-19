@@ -10,13 +10,13 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 
 ```
 ACTIVE_TICKET:              0.5
-STATUS:                     PENDING
-BASELINE_COMMIT:            (to be set when 0.5 starts)
+STATUS:                     BUILDING
+BASELINE_COMMIT:            cb3f0911910b9f801fd9a4b16d0973ca7adc6fa5
 REVIEW_CYCLE:               0
 LAST_DETERMINISTIC_RESULT:  PASS (ticket 0.4) — `.venv/Scripts/python.exe -m ruff check .` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 23 source files"); `.venv/Scripts/python.exe -m pytest` (exit 0, "1 passed in 0.36s"). All three re-run independently by the coordinator. NOTE: the ticket's literal acceptance criterion ("Badge green on `main`") describes a remote GitHub Actions outcome after a push, which this harness never performs (`AUTO_PUSH: never`) — these three local runs are the documented, human-accepted proxy; the actual badge colour will only be confirmable once a human pushes `main`.
 LAST_REVIEW_RESULT:         PASS (ticket 0.4) — no findings; one non-blocking note (unquoted `.[dev]` glob in ci.yml, not a defect)
 LAST_PASSED_TICKET:         0.4
-LAST_COMMIT:                (set after this commit; see ticket log)
+LAST_COMMIT:                cb3f0911910b9f801fd9a4b16d0973ca7adc6fa5 — "ticket 0.4: GitHub Actions lint -> typecheck -> test; badge in README"
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
