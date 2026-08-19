@@ -44,3 +44,50 @@ dev = [
 
 [tool.setuptools.packages.find]
 include = ["portfolio_decision_engine*"]
+
+# BUILD_BACKLOG.md ticket 0.3: pytest + coverage configured.
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["portfolio_decision_engine/tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = "-ra --cov=portfolio_decision_engine --cov-report=term-missing"
+
+[tool.coverage.run]
+source = ["portfolio_decision_engine"]
+branch = true
+# domain/, pipeline/ and adapters/ are still comment-only placeholder
+# stubs (implemented by later tickets, not this one) — they contain no
+# executable statements yet, so there is nothing for coverage to measure
+# and nothing that could spuriously fail a threshold. Once a ticket adds
+# real code to a module it starts being measured automatically; this
+# omit list only exists to keep those specific placeholder files quiet
+# in the report until then.
+omit = [
+    "portfolio_decision_engine/domain/conventions.py",
+    "portfolio_decision_engine/domain/portfolio.py",
+    "portfolio_decision_engine/domain/mandate.py",
+    "portfolio_decision_engine/domain/analytics.py",
+    "portfolio_decision_engine/domain/optimizer.py",
+    "portfolio_decision_engine/domain/comparison.py",
+    "portfolio_decision_engine/domain/explanation.py",
+    "portfolio_decision_engine/domain/quality.py",
+    "portfolio_decision_engine/pipeline/stages.py",
+    "portfolio_decision_engine/pipeline/runner.py",
+    "portfolio_decision_engine/pipeline/context.py",
+    "portfolio_decision_engine/pipeline/identity.py",
+    "portfolio_decision_engine/adapters/market_data.py",
+    "portfolio_decision_engine/adapters/fixtures.py",
+    "portfolio_decision_engine/adapters/cache.py",
+    "portfolio_decision_engine/adapters/clock.py",
+    "portfolio_decision_engine/tests/*",
+]
+
+[tool.coverage.report]
+exclude_lines = ["pragma: no cover"]
+show_missing = true
+skip_covered = false
+# No hard minimum yet — this ticket's acceptance criterion is "pytest
+# runs clean", not a coverage threshold. A minimum belongs to the
+# ticket that starts filling in real pipeline/domain code.

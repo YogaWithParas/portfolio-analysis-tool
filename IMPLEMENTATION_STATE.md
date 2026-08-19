@@ -9,15 +9,15 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 ## Current
 
 ```
-ACTIVE_TICKET:              0.3
-STATUS:                     BUILDING
-BASELINE_COMMIT:            4531a4b33f4525a7fccde1b0a874fc693fa9dc25
+ACTIVE_TICKET:              0.4
+STATUS:                     PENDING
+BASELINE_COMMIT:            (to be set when 0.4 starts)
 REVIEW_CYCLE:               0
-LAST_DETERMINISTIC_RESULT:  PASS (ticket 0.2) — `python -m venv .venv` (exit 0); `.venv/Scripts/python.exe -m pip install -e .` (exit 0, "Successfully installed portfolio-decision-engine-0.1.0", re-run independently by coordinator, confirmed twice); `pip show portfolio-decision-engine` (exit 0, editable location matches repo). pytest/lint/typecheck/import-boundary not yet applicable (tickets 0.3/0.4/0.5).
-LAST_REVIEW_RESULT:         PASS (ticket 0.2) — no findings, no non-blocking notes requiring action
-LAST_PASSED_TICKET:         0.2
-LAST_COMMIT:                4531a4b33f4525a7fccde1b0a874fc693fa9dc25 — "ticket 0.2: New repository scaffold"
-ESCALATION:                 none
+LAST_DETERMINISTIC_RESULT:  PASS (ticket 0.3) — `.venv/Scripts/python.exe -m pip install -e .[dev]` (exit 0, installed pytest-8.4.2, pytest-cov-5.0.0, ruff-0.16.3, mypy-1.20.2); `.venv/Scripts/python.exe -m pytest` (exit 0, "1 passed in 0.63s", collected `portfolio_decision_engine/tests/test_package_import.py`).
+LAST_REVIEW_RESULT:         PASS (ticket 0.3) — no findings
+LAST_PASSED_TICKET:         0.3
+LAST_COMMIT:                (set after this commit; see ticket log)
+ESCALATION:                 resolved — human chose option C (widen `.claude/settings.local.json` pip-install allow rule to a wildcard) and applied the edit themselves, since the coordinator's own Edit/Write to that file is hard-denied by the permission layer regardless of in-chat approval. Ticket 0.3 unblocked and passed.
 APPLICATION_READY:          NO
 ```
 
@@ -46,7 +46,8 @@ AUTO_PUSH:                  never
 |---|---|---|---|---|---|
 | 0.1 | **SUPERSEDED_BY_CLEAN_REBUILD** | none applicable | not reviewed | — | The active V1 README and implementation were replaced by the clean V2 working tree. Original V1 is preserved at tag `v1-original`. **Ticket 0.1 did not pass its original acceptance criterion** — the criterion no longer applies, because the artefact it governed is no longer in the active tree. |
 | 0.2 | **PASS** | `python -m venv .venv` (0); `pip install -e .` (0, re-run independently); `pip show portfolio-decision-engine` (0) | PASS, no findings | `4531a4b33f4525a7fccde1b0a874fc693fa9dc25` | Package scaffold per `TECH_SPEC.md` §3.1 (`domain/`, `pipeline/`, `adapters/`, `api/`, `web/`, `config/`, `fixtures/`, `tests/`), `pyproject.toml` with pinned deps, `LICENSE` (MIT), `.gitignore` fixed to stop excluding `*.csv`/`*.xlsx`/`*.json` (resolves "Known items" §1 below). All domain/pipeline/adapter modules are placeholder stubs — implementation is later tickets' scope. Session was interrupted mid-build and resumed; builder verified rather than rewrote the carried-over work. |
-| 0.3 | **ACTIVE** | — | — | — | Next ticket: pytest + coverage configured; one trivial passing test. |
+| 0.3 | **PASS** | `pip install -e .[dev]` (0); `pytest` (0, 1 passed) | PASS, no findings | (see commit below) | pytest + coverage configured (`[tool.pytest.ini_options]`, `[tool.coverage.run]`/`[tool.coverage.report]` in `pyproject.toml`); one genuine (non-vacuous) test, `test_portfolio_decision_engine_package_imports_successfully`. Blocked mid-ticket on a Bash-allowlist gap (no permitted command could install the `dev` extras); resolved by human editing `.claude/settings.local.json` directly (option C — widened `pip install -e .` to a wildcard) since the coordinator cannot self-modify permission config. See escalation record above. |
+| 0.4 | **ACTIVE** | — | — | — | Next ticket: GitHub Actions lint → typecheck → test; badge in README. |
 
 ---
 
