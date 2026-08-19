@@ -10,13 +10,13 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 
 ```
 ACTIVE_TICKET:              1.2
-STATUS:                     PENDING
-BASELINE_COMMIT:            (to be set when 1.2 starts)
+STATUS:                     BUILDING
+BASELINE_COMMIT:            1a6c777f8fe5a219095313d025de92348618b281
 REVIEW_CYCLE:               0
 LAST_DETERMINISTIC_RESULT:  PASS (ticket 1.1) — `.venv/Scripts/python.exe -m pytest -v` (exit 0, 28 passed; `domain/conventions.py` at 100% line/branch coverage); `.venv/Scripts/python.exe -m ruff check .` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 25 source files"). All re-run independently by the coordinator.
 LAST_REVIEW_RESULT:         PASS (ticket 1.1) — no blocking findings; 3 non-blocking notes (tests/ directory excluded from the bare-252 scan; reviewer couldn't self-execute pytest in its sandbox, relied on coordinator's run + static reading; ASCII approximations of ×/Σ notation in definition strings, cosmetic)
 LAST_PASSED_TICKET:         1.1
-LAST_COMMIT:                (set after this commit; see ticket log)
+LAST_COMMIT:                1a6c777f8fe5a219095313d025de92348618b281 — "ticket 1.1: domain/conventions.py -- the register from TECH_SPEC.md §2"
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
