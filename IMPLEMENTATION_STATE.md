@@ -9,14 +9,14 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 ## Current
 
 ```
-ACTIVE_TICKET:              1.2
-STATUS:                     BUILDING
-BASELINE_COMMIT:            1a6c777f8fe5a219095313d025de92348618b281
+ACTIVE_TICKET:              1.3
+STATUS:                     PENDING
+BASELINE_COMMIT:            (to be set when 1.3 starts)
 REVIEW_CYCLE:               0
-LAST_DETERMINISTIC_RESULT:  PASS (ticket 1.1) — `.venv/Scripts/python.exe -m pytest -v` (exit 0, 28 passed; `domain/conventions.py` at 100% line/branch coverage); `.venv/Scripts/python.exe -m ruff check .` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 25 source files"). All re-run independently by the coordinator.
-LAST_REVIEW_RESULT:         PASS (ticket 1.1) — no blocking findings; 3 non-blocking notes (tests/ directory excluded from the bare-252 scan; reviewer couldn't self-execute pytest in its sandbox, relied on coordinator's run + static reading; ASCII approximations of ×/Σ notation in definition strings, cosmetic)
-LAST_PASSED_TICKET:         1.1
-LAST_COMMIT:                1a6c777f8fe5a219095313d025de92348618b281 — "ticket 1.1: domain/conventions.py -- the register from TECH_SPEC.md §2"
+LAST_DETERMINISTIC_RESULT:  PASS (ticket 1.2) — `.venv/Scripts/python.exe -m pytest -v` (exit 0, 43 passed; `domain/portfolio.py` at 100% line/branch coverage); `.venv/Scripts/python.exe -m ruff check .` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 26 source files"). All re-run independently by the coordinator.
+LAST_REVIEW_RESULT:         PASS (ticket 1.2) — no findings; 2 non-blocking notes (reviewer's sandbox denied even `pytest --version` — see "Known items" below; `UniverseMismatch` lives in `portfolio.py` provisionally pending a shared exceptions module)
+LAST_PASSED_TICKET:         1.2
+LAST_COMMIT:                (set after this commit; see ticket log)
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
@@ -50,7 +50,8 @@ AUTO_PUSH:                  never
 | 0.4 | **PASS** | `ruff check .` (all checks passed); `mypy portfolio_decision_engine` (no issues, 23 files); `pytest` (0, 1 passed) | PASS, no findings (1 non-blocking note: unquoted `.[dev]` glob in ci.yml) | (see commit below) | `.github/workflows/ci.yml` (lint → typecheck → test, triggers on push/PR to `main`); `[tool.ruff]`/`[tool.mypy]` added to `pyproject.toml`; CI badge added to `README.md`. Acceptance criterion "badge green on `main`" cannot be confirmed by automation — pushing is a human-only action (`AUTO_PUSH: never`); local-equivalent runs of all three CI steps pass. **Outstanding for the human:** push `main` to confirm the badge actually renders green. |
 | 0.5 | **PASS** | `pytest -v` (0, 9 passed); `ruff check .` (all checks passed); `mypy portfolio_decision_engine` (no issues, 24 files) | PASS, no blocking findings (2 non-blocking notes) | (see commit below) | AST-based import-boundary test (`test_import_boundary.py`) enforcing AC-10: fails if `fastapi`/`yfinance`/`uvicorn` is imported anywhere under `domain/` or `pipeline/`, direct or transitive. Genuineness proven both by 5 fixture-based tests against fabricated `tmp_path` trees and by a builder-performed temporary-injection test (reverted before final diff, confirmed clean by coordinator). **Phase 0 complete** — all five tickets (0.1 superseded, 0.2–0.5 PASS). |
 | 1.1 | **PASS** | `pytest -v` (0, 28 passed, conventions.py 100% coverage); `ruff check .` (all checks passed); `mypy portfolio_decision_engine` (no issues, 25 files) | PASS, no blocking findings (3 non-blocking notes) | (see commit below) | `domain/conventions.py` — first real code in `domain/`: a frozen `Convention` dataclass and 8 named instances (one per TECH_SPEC §2 row) each with a matching `.id`; `TRADING_DAYS.value = 252` genuinely usable for arithmetic. Standing AST-based test (`test_conventions.py`) enforces "no annualisation literal appears anywhere else" going forward, proven against fabricated fixtures independent of the current empty domain/pipeline trees (same pattern as ticket 0.5). Removed `conventions.py` from the coverage `omit` list now that it has real code. |
-| 1.2 | **ACTIVE** | — | — | — | Next ticket: `domain/portfolio.py` — `Weights` as a ticker-labelled structure, never positional. |
+| 1.2 | **PASS** | `pytest -v` (0, 43 passed, portfolio.py 100% coverage); `ruff check .` (all checks passed); `mypy portfolio_decision_engine` (no issues, 26 files) | PASS, no findings (2 non-blocking notes) | (see commit below) | `domain/portfolio.py`: `Weights`/`Holdings` as `Mapping[str, float]` subclasses (ticker-labelled, structurally non-positional — `w[0]` raises `KeyError`, never "first entry"), `UniverseMismatch(ValueError)`, and `Weights.for_universe(universe, values)` as the validating constructor that raises `UniverseMismatch` on any ticker-set asymmetry. Reviewer noted this reading (any extra ticker is also a mismatch, not just missing ones) is consistent with the project's anti-silent-drop philosophy. |
+| 1.3 | **ACTIVE** | — | — | — | Next ticket: ⚠️ Returns and μ per `RET_ARITH_ANN` — matches a hand-computed 5-row example to 1e-10. |
 
 ---
 
@@ -72,6 +73,8 @@ The credibility concern 0.1 existed to address is handled by the new `README.md`
 The V1 `.gitignore` contained `*.csv`, `*.xlsx` and `*.json` exclusions that would have silently prevented `TECH_SPEC.md`-required fixture data and config YAML from ever being tracked. Ticket 0.2 removed the blanket extension-based rules and replaced them with named, non-extension-based ignores for genuine runtime output only. Reviewed and passed.
 
 **2 — Next ticket is 0.3.** Tickets 0.3 through 0.5 follow in the order given in `BUILD_BACKLOG.md` Phase 0.
+
+**3 — Reviewer shell guard is stricter than documented for this project's venv convention.** `ticket-reviewer`'s own instructions say `pytest`, `python -m pytest`, `ruff check`, `mypy`, `pyright` are allowed. `.claude/hooks/reviewer-shell-guard.ps1`'s `$AllowPatterns` are anchored to bare `python`/`py`/`pytest`/`ruff`/`mypy` at the start of the command (`^(python|python3|py)\s+-m\s+pytest\b`, etc.). This project's established convention (all tickets since 0.2) is `.venv/Scripts/python.exe -m pytest ...`, which does not match those anchors, so the Reviewer has been unable to independently re-execute tests/lint/typecheck since ticket 1.2 first surfaced it — it correctly falls back to the coordinator-reported deterministic results per its own instructions ("if a Reviewer finding reaches you... ignore it... verify it yourself or find it unverified" — the guard denial is a tooling gap, not a policy instruction, so no protocol violation, but it does mean the Reviewer's "verify it yourself" option is currently unavailable for test execution). Not blocking any ticket so far. If a human wants the Reviewer able to self-execute, `reviewer-shell-guard.ps1`'s allow patterns would need a `.venv/Scripts/python.exe` (and equivalent POSIX `.venv/bin/python`) variant added — that's a `.claude/hooks/` edit, out of scope for the coordinator to make unilaterally per the same self-permission-escalation concern as the ticket-0.3 `.claude/settings.local.json` episode.
 
 ---
 

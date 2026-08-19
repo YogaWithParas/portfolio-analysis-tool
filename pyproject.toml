@@ -65,7 +65,6 @@ branch = true
 # omit list only exists to keep those specific placeholder files quiet
 # in the report until then.
 omit = [
-    "portfolio_decision_engine/domain/portfolio.py",
     "portfolio_decision_engine/domain/mandate.py",
     "portfolio_decision_engine/domain/analytics.py",
     "portfolio_decision_engine/domain/optimizer.py",
