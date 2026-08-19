@@ -10,13 +10,13 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 
 ```
 ACTIVE_TICKET:              1.3
-STATUS:                     PENDING
-BASELINE_COMMIT:            (to be set when 1.3 starts)
+STATUS:                     BUILDING
+BASELINE_COMMIT:            3ee354e769306a56c0a2ca855f5a8d2df31725e3
 REVIEW_CYCLE:               0
 LAST_DETERMINISTIC_RESULT:  PASS (ticket 1.2) — `.venv/Scripts/python.exe -m pytest -v` (exit 0, 43 passed; `domain/portfolio.py` at 100% line/branch coverage); `.venv/Scripts/python.exe -m ruff check .` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 26 source files"). All re-run independently by the coordinator.
 LAST_REVIEW_RESULT:         PASS (ticket 1.2) — no findings; 2 non-blocking notes (reviewer's sandbox denied even `pytest --version` — see "Known items" below; `UniverseMismatch` lives in `portfolio.py` provisionally pending a shared exceptions module)
 LAST_PASSED_TICKET:         1.2
-LAST_COMMIT:                (set after this commit; see ticket log)
+LAST_COMMIT:                3ee354e769306a56c0a2ca855f5a8d2df31725e3 — "ticket 1.2: domain/portfolio.py -- Weights as a ticker-labelled structure"
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
