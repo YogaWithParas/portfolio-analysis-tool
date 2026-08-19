@@ -10,13 +10,13 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 
 ```
 ACTIVE_TICKET:              1.1
-STATUS:                     PENDING
-BASELINE_COMMIT:            (to be set when 1.1 starts)
+STATUS:                     BUILDING
+BASELINE_COMMIT:            2b39bffff698799c9b37276b3809823cf41a3f5b
 REVIEW_CYCLE:               0
 LAST_DETERMINISTIC_RESULT:  PASS (ticket 0.5) — `.venv/Scripts/python.exe -m pytest -v` (exit 0, 9 passed — 8 new in `test_import_boundary.py`, 1 pre-existing); `.venv/Scripts/python.exe -m ruff check .` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 24 source files"). All re-run independently by the coordinator.
 LAST_REVIEW_RESULT:         PASS (ticket 0.5) — no blocking findings; 2 non-blocking notes (uvicorn added to banned-module list beyond the criterion's literal fastapi/yfinance, disclosed and justified; parametrized real-tree test currently exercises only placeholder files, genuineness instead established by 5 fixture-based tests — both accepted as reasonable for a Phase 0 scaffolding ticket)
 LAST_PASSED_TICKET:         0.5
-LAST_COMMIT:                (set after this commit; see ticket log)
+LAST_COMMIT:                2b39bffff698799c9b37276b3809823cf41a3f5b — "ticket 0.5: import-boundary test (AC-10)"
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
