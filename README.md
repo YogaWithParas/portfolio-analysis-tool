@@ -1,5 +1,7 @@
 # Portfolio Decision Engine
 
+[![CI](https://github.com/YogaWithParas/portfolio-analysis-tool/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/YogaWithParas/portfolio-analysis-tool/actions/workflows/ci.yml)
+
 A ground-up rebuild of the earlier Portfolio Analysis Tool.
 
 The first version explored Modern Portfolio Theory in a Dash dashboard. It worked well enough to learn from, and an audit of it — kept in `research/V1_AUDIT.md` — found problems serious enough that extending it was the wrong move: results that changed between runs, assets silently dropped when market data had gaps, two different definitions of return plotted on the same chart, and no tests over any of the financial logic.

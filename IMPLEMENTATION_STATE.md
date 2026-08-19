@@ -9,14 +9,14 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 ## Current
 
 ```
-ACTIVE_TICKET:              0.4
-STATUS:                     BUILDING
-BASELINE_COMMIT:            6f639d09772fcf521b5ae854e7ebf32e091aa009
+ACTIVE_TICKET:              0.5
+STATUS:                     PENDING
+BASELINE_COMMIT:            (to be set when 0.5 starts)
 REVIEW_CYCLE:               0
-LAST_DETERMINISTIC_RESULT:  PASS (ticket 0.3) — `.venv/Scripts/python.exe -m pip install -e .[dev]` (exit 0, installed pytest-8.4.2, pytest-cov-5.0.0, ruff-0.16.3, mypy-1.20.2); `.venv/Scripts/python.exe -m pytest` (exit 0, "1 passed in 0.63s", collected `portfolio_decision_engine/tests/test_package_import.py`).
-LAST_REVIEW_RESULT:         PASS (ticket 0.3) — no findings
-LAST_PASSED_TICKET:         0.3
-LAST_COMMIT:                6f639d09772fcf521b5ae854e7ebf32e091aa009 — "state: record ticket 0.3 commit SHA, set baseline for 0.4"
+LAST_DETERMINISTIC_RESULT:  PASS (ticket 0.4) — `.venv/Scripts/python.exe -m ruff check .` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 23 source files"); `.venv/Scripts/python.exe -m pytest` (exit 0, "1 passed in 0.36s"). All three re-run independently by the coordinator. NOTE: the ticket's literal acceptance criterion ("Badge green on `main`") describes a remote GitHub Actions outcome after a push, which this harness never performs (`AUTO_PUSH: never`) — these three local runs are the documented, human-accepted proxy; the actual badge colour will only be confirmable once a human pushes `main`.
+LAST_REVIEW_RESULT:         PASS (ticket 0.4) — no findings; one non-blocking note (unquoted `.[dev]` glob in ci.yml, not a defect)
+LAST_PASSED_TICKET:         0.4
+LAST_COMMIT:                (set after this commit; see ticket log)
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
@@ -47,7 +47,8 @@ AUTO_PUSH:                  never
 | 0.1 | **SUPERSEDED_BY_CLEAN_REBUILD** | none applicable | not reviewed | — | The active V1 README and implementation were replaced by the clean V2 working tree. Original V1 is preserved at tag `v1-original`. **Ticket 0.1 did not pass its original acceptance criterion** — the criterion no longer applies, because the artefact it governed is no longer in the active tree. |
 | 0.2 | **PASS** | `python -m venv .venv` (0); `pip install -e .` (0, re-run independently); `pip show portfolio-decision-engine` (0) | PASS, no findings | `4531a4b33f4525a7fccde1b0a874fc693fa9dc25` | Package scaffold per `TECH_SPEC.md` §3.1 (`domain/`, `pipeline/`, `adapters/`, `api/`, `web/`, `config/`, `fixtures/`, `tests/`), `pyproject.toml` with pinned deps, `LICENSE` (MIT), `.gitignore` fixed to stop excluding `*.csv`/`*.xlsx`/`*.json` (resolves "Known items" §1 below). All domain/pipeline/adapter modules are placeholder stubs — implementation is later tickets' scope. Session was interrupted mid-build and resumed; builder verified rather than rewrote the carried-over work. |
 | 0.3 | **PASS** | `pip install -e .[dev]` (0); `pytest` (0, 1 passed) | PASS, no findings | (see commit below) | pytest + coverage configured (`[tool.pytest.ini_options]`, `[tool.coverage.run]`/`[tool.coverage.report]` in `pyproject.toml`); one genuine (non-vacuous) test, `test_portfolio_decision_engine_package_imports_successfully`. Blocked mid-ticket on a Bash-allowlist gap (no permitted command could install the `dev` extras); resolved by human editing `.claude/settings.local.json` directly (option C — widened `pip install -e .` to a wildcard) since the coordinator cannot self-modify permission config. See escalation record above. |
-| 0.4 | **ACTIVE** | — | — | — | Next ticket: GitHub Actions lint → typecheck → test; badge in README. |
+| 0.4 | **PASS** | `ruff check .` (all checks passed); `mypy portfolio_decision_engine` (no issues, 23 files); `pytest` (0, 1 passed) | PASS, no findings (1 non-blocking note: unquoted `.[dev]` glob in ci.yml) | (see commit below) | `.github/workflows/ci.yml` (lint → typecheck → test, triggers on push/PR to `main`); `[tool.ruff]`/`[tool.mypy]` added to `pyproject.toml`; CI badge added to `README.md`. Acceptance criterion "badge green on `main`" cannot be confirmed by automation — pushing is a human-only action (`AUTO_PUSH: never`); local-equivalent runs of all three CI steps pass. **Outstanding for the human:** push `main` to confirm the badge actually renders green. |
+| 0.5 | **ACTIVE** | — | — | — | Next ticket: import-boundary test — `domain/`/`pipeline/` import no web framework, no market-data library (AC-10). |
 
 ---
 

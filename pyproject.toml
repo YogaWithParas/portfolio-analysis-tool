@@ -91,3 +91,26 @@ skip_covered = false
 # No hard minimum yet — this ticket's acceptance criterion is "pytest
 # runs clean", not a coverage threshold. A minimum belongs to the
 # ticket that starts filling in real pipeline/domain code.
+
+# BUILD_BACKLOG.md ticket 0.4: lint configured. domain/, pipeline/ and
+# adapters/ are still comment-only placeholder stubs with no executable
+# statements, so there is nothing in them for ruff to flag; this config
+# is deliberately conventional rather than maximal so it doesn't start
+# failing for its own sake once real code lands.
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+
+# BUILD_BACKLOG.md ticket 0.4: typecheck configured. Kept permissive
+# (no --strict) for the same reason as the ruff config above — the
+# package is still placeholder stubs and tests only.
+[tool.mypy]
+python_version = "3.12"
+files = ["portfolio_decision_engine"]
+ignore_missing_imports = true
+warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
