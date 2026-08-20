@@ -10,13 +10,13 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 
 ```
 ACTIVE_TICKET:              1.4
-STATUS:                     PENDING
-BASELINE_COMMIT:            (to be set when 1.4 starts)
+STATUS:                     BUILDING
+BASELINE_COMMIT:            7de059a009989fdc7ba01662c7a974e95226e4fc
 REVIEW_CYCLE:               0
 LAST_DETERMINISTIC_RESULT:  PASS (ticket 1.3) — `.venv/Scripts/python.exe -m pytest -v` (exit 0, 54 passed; `domain/analytics.py` at 100% line coverage, `domain/portfolio.py` at 100% line/branch coverage after the `TickerLabelled` rename); `.venv/Scripts/python.exe -m ruff check .` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 27 source files"). All re-run independently by the coordinator. Builder session was interrupted by a 600s watchdog stall mid-verification and resumed fresh; coordinator independently re-verified the hand-computed `Fraction`-based reference arithmetic (prices [100,105,100,110,99] → mu = 3/20 = 0.15 exactly) by hand before accepting it.
 LAST_REVIEW_RESULT:         PASS (ticket 1.3) — no findings; reviewer independently re-derived both hand-computed references and traced the NaN-adversarial case by hand; 3 non-blocking notes (reviewer's sandbox denied all Bash execution this time, relied on coordinator's results + own static/manual verification; `TickerLabelled` rename is outside the ticket's literal title but judged legitimate, well-documented, behaviourally inert; `expected_returns()` uses `skipna=True`, silently excluding a NaN date from that ticker's own mean — flagged as a STAGE 3-vs-STAGE 2 scope boundary to keep in mind, not a defect here)
 LAST_PASSED_TICKET:         1.3
-LAST_COMMIT:                (set after this commit; see ticket log)
+LAST_COMMIT:                7de059a009989fdc7ba01662c7a974e95226e4fc — "ticket 1.3: domain/analytics.py -- returns and mu per RET_ARITH_ANN"
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
