@@ -9,14 +9,14 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 ## Current
 
 ```
-ACTIVE_TICKET:              3.2
-STATUS:                     PASS
-BASELINE_COMMIT:            b2ac75a6e9cafe6cf6fb3b8142af40515076be57
-REVIEW_CYCLE:               1
+ACTIVE_TICKET:              3.3
+STATUS:                     BUILDING
+BASELINE_COMMIT:            2fd57e26760ae50e9378a8a8761d5b37556a3526
+REVIEW_CYCLE:               0
 LAST_DETERMINISTIC_RESULT:  PASS (ticket 3.2) — `.venv/Scripts/python.exe -m pytest -q` (exit 0, 324 passed — 11 new in `test_mandates_adapter.py`, 22 new in `test_mandate.py`; `adapters/mandates.py`/`domain/mandate.py` both 100% line/branch coverage); `.venv/Scripts/python.exe -m ruff check portfolio_decision_engine` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 42 source files"). No `pyproject.toml` dependency changes (`pyyaml` already pinned since ticket 0.2). All re-run independently by the coordinator.
 LAST_REVIEW_RESULT:         PASS (ticket 3.2) — no blocking or major findings. Reviewer independently verified the deferral of cross-rule contradiction detection ("a lower bound above an upper bound for the same scope") to ticket 3.7a is a reasonable, well-argued reading consistent with STAGE 5 CHECK_MANDATE's own "detected here because it is decidable without solving" text and the backlog's ticket ordering — flagged as a genuine but pre-existing spec-level tension (STAGE 1's own FAILURE CONDITION table literally names this case) for a future STAGE 1 pipeline-wiring ticket to resolve, not a gap in this ticket's own narrower AC. Confirmed the domain/adapters I/O boundary is respected (only `adapters/mandates.py` imports `yaml`), confirmed `mandate_rule_digest`'s order-insensitivity is genuinely proven (non-symmetric rule content, not accidentally passing), confirmed the digest correctly excludes `mandate_id` per TECH_SPEC §6.1's two-separate-fields design, and traced float-repr digest stability directly (CPython's shortest-round-tripping `repr()` is deterministic regardless of source YAML textual form). 2 non-blocking notes: the "same rules, different mandate_id → same digest" property, while correctly implemented, has no test that isolates it from other simultaneous changes; reviewer's sandbox again blocked independent execution (Known Item 3).
 LAST_PASSED_TICKET:         3.2
-LAST_COMMIT:                (pending — recorded after this commit)
+LAST_COMMIT:                2fd57e26760ae50e9378a8a8761d5b37556a3526 — "ticket 3.2: config/mandates.yaml + loader; rule-digest derivation"
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
