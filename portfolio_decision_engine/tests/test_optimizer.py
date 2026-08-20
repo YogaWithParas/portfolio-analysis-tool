@@ -33,6 +33,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from typing import Any
+from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
@@ -54,8 +55,10 @@ from portfolio_decision_engine.domain.mandate import (
     RuleEvaluation,
     RuleStatus,
     RuleType,
+    scan_for_contradictions,
 )
 from portfolio_decision_engine.domain.optimizer import (
+    MandateInfeasible,
     Objective,
     OptimizerNonConvergenceError,
     PostSolveConstraintViolationError,
@@ -906,3 +909,326 @@ def test_verify_solution_reads_from_evaluate_mandates_own_report_not_an_independ
 
     with pytest.raises(PostSolveConstraintViolationError, match=r"measured=10\.0"):
         verify_solution(weights, mandate)
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.7b -- general infeasibility reporting
+# =============================================================================
+#
+# Acceptance criterion (verbatim, AC-8 second sentence -- this ticket's own
+# scope): "Any other solver infeasibility is reported as `MANDATE INFEASIBLE
+# — NO COMPLIANT PORTFOLIO FOUND` with the active rules listed. Do not claim
+# a minimal conflicting subset."
+
+
+class _FakeInfeasibleResult:
+    """A stand-in for `scipy.optimize.OptimizeResult` reporting SLSQP's own documented
+    infeasibility exit mode: `status=4`, "Inequality constraints incompatible".
+    """
+
+    def __init__(self) -> None:
+        self.success = False
+        self.message = "Inequality constraints incompatible"
+        self.status = 4
+        self.nit = 7
+        self.x = np.array([0.5, 0.5])
+        self.fun = 999.0
+
+
+def test_optimize_portfolio_raises_mandate_infeasible_with_the_exact_literal_text_and_every_active_rule(  # noqa: E501
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-8's own core witness (second sentence): a solver-reported infeasibility with no
+    deterministic contradiction raises `MandateInfeasible` carrying the exact literal text
+    `MANDATE INFEASIBLE — NO COMPLIANT PORTFOLIO FOUND` and every active rule.
+
+    The mandate below (MAX_POSITION=0.60 wildcard, MIN_POSITION=0.00 wildcard) is, in reality,
+    trivially feasible -- `scan_for_contradictions(mandate, tickers)` genuinely returns `()`
+    for it (asserted directly below, as the premise this test depends on). Within the MVP-A
+    grammar, `scan_for_contradictions`'s own three classes (inverted bounds, Sigma(lower) > 1,
+    Sigma(upper) < 1) are exactly the necessary-and-sufficient feasibility condition for a
+    box-constrained, sum-to-one linear system, so no genuinely-infeasible-yet-scan-clean
+    mandate can be constructed within this grammar -- `scipy.optimize.minimize` is therefore
+    monkeypatched to report SLSQP's own documented infeasibility exit mode directly, mirroring
+    ticket 3.4's own established monkeypatch-`minimize` testing pattern (see this test module's
+    own docstring, test 4).
+    """
+    tickers = ("A", "B")
+    mandate = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION", type=RuleType.POSITION_UPPER_BOUND, limit=0.60, applies_to="*"
+            ),
+            MandateRule(
+                id="MIN_POSITION", type=RuleType.POSITION_LOWER_BOUND, limit=0.00, applies_to="*"
+            ),
+        ),
+    )
+    assert scan_for_contradictions(mandate, tickers) == ()  # genuinely no deterministic finding
+
+    frame = pd.DataFrame({"A": [0.04, 0.0], "B": [0.0, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+
+    def _fake_minimize(*args: Any, **kwargs: Any) -> _FakeInfeasibleResult:
+        return _FakeInfeasibleResult()
+
+    monkeypatch.setattr(optimizer, "minimize", _fake_minimize)
+
+    with pytest.raises(MandateInfeasible) as excinfo:
+        optimize_portfolio(
+            mu=mu,
+            sigma=sigma,
+            objective=Objective.MIN_VOLATILITY,
+            risk_free_rate=0.0,
+            universe=tickers,
+            mandate=mandate,
+        )
+
+    message = str(excinfo.value)
+    assert "MANDATE INFEASIBLE — NO COMPLIANT PORTFOLIO FOUND" in message
+    # Every active rule is named -- not just some.
+    assert "id='MAX_POSITION'" in message
+    assert "id='MIN_POSITION'" in message
+    assert "type='position_upper_bound'" in message
+    assert "type='position_lower_bound'" in message
+    assert "limit=0.6" in message
+    assert "limit=0.0" in message
+
+
+def test_format_active_rules_names_every_rule_impartially_never_a_subset() -> None:
+    """Direct, code-level proof of AC-8's "do not claim a minimal conflicting subset":
+    `_format_active_rules` names every rule in `mandate.rules`, regardless of count, with no
+    filtering/ranking/early-exit of any kind -- exercised directly, not merely inferred from
+    an end-to-end test.
+    """
+    mandate = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(id="R1", type=RuleType.POSITION_UPPER_BOUND, limit=0.5, applies_to="A"),
+            MandateRule(id="R2", type=RuleType.POSITION_LOWER_BOUND, limit=0.1, applies_to="B"),
+            MandateRule(
+                id="R3", type=RuleType.POSITION_UPPER_BOUND, limit=0.3, applies_to="*"
+            ),
+        ),
+    )
+
+    description = optimizer._format_active_rules(mandate)
+
+    for rule in mandate.rules:
+        assert f"id={rule.id!r}" in description
+        assert f"type={rule.type.value!r}" in description
+        assert f"limit={rule.limit!r}" in description
+        assert f"applies_to={rule.applies_to!r}" in description
+    # Every rule appears exactly once -- never collapsed to a subset.
+    assert description.count("id=") == len(mandate.rules)
+
+
+def test_optimize_portfolio_raises_mandate_infeasible_without_calling_minimize_when_scan_finds_a_contradiction(  # noqa: E501
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-8's first sentence, applied at `optimize_portfolio`'s own call boundary: a mandate
+    `scan_for_contradictions` flags (inverted bounds: MAX_X=0.10 < MIN_X=0.20, both
+    applies_to="X" -- the same hand-checked case as `test_mandate.py`'s
+    `test_scan_detects_inverted_bounds_and_names_both_contradicting_rules`) never reaches
+    `scipy.optimize.minimize` at all -- proven via an `assert_not_called()`-style spy,
+    mirroring this codebase's established pattern (`test_market_data_yfinance_provider.py`,
+    `test_invariant_no_silent_asset_loss.py`) -- and raises `MandateInfeasible` using the
+    scan's own findings, not the generic no-known-cause literal text.
+    """
+    tickers = ("X", "Y")
+    mandate = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(id="MAX_X", type=RuleType.POSITION_UPPER_BOUND, limit=0.10, applies_to="X"),
+            MandateRule(id="MIN_X", type=RuleType.POSITION_LOWER_BOUND, limit=0.20, applies_to="X"),
+        ),
+    )
+    findings = scan_for_contradictions(mandate, tickers)
+    assert len(findings) == 1  # sanity-check the premise (hand-derived in test_mandate.py)
+
+    frame = pd.DataFrame({"X": [0.04, 0.0], "Y": [0.0, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"X": 0.08, "Y": 0.05})
+
+    minimize_spy = MagicMock(side_effect=AssertionError("minimize should not have been called"))
+    monkeypatch.setattr(optimizer, "minimize", minimize_spy)
+
+    with pytest.raises(MandateInfeasible) as excinfo:
+        optimize_portfolio(
+            mu=mu,
+            sigma=sigma,
+            objective=Objective.MIN_VOLATILITY,
+            risk_free_rate=0.0,
+            universe=tickers,
+            mandate=mandate,
+        )
+
+    minimize_spy.assert_not_called()
+    message = str(excinfo.value)
+    assert "MANDATE INFEASIBLE — NO COMPLIANT PORTFOLIO FOUND" not in message
+    assert "MAX_X" in message
+    assert "MIN_X" in message
+
+
+def test_optimize_portfolio_with_a_mandate_calls_scan_for_contradictions_before_minimize_and_proceeds_when_it_finds_nothing(  # noqa: E501
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pre-solve scan is genuinely wired in (not merely present in source): spies on both
+    `optimizer.scan_for_contradictions` and `optimizer.minimize` and confirms the scan is
+    called exactly once, with `(mandate, tickers)` -- and, since it finds nothing for this
+    well-formed mandate, the solve proceeds and `minimize` is still called exactly once,
+    reproducing ticket 3.5's own already-reviewed end-to-end binding-mandate scenario exactly.
+    """
+    from portfolio_decision_engine.adapters.mandates import load_mandate
+
+    a, b, c, d = Fraction(1, 100), Fraction(1, 50), Fraction(3, 100), Fraction(1, 25)
+    tickers = ("A", "B", "C", "D")
+    frame = pd.DataFrame(
+        {
+            "A": [float(a), 0.0, 0.0, 0.0],
+            "B": [0.0, float(b), 0.0, 0.0],
+            "C": [0.0, 0.0, float(c), 0.0],
+            "D": [0.0, 0.0, 0.0, float(d)],
+        },
+        index=list(tickers),
+    )
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.10, "B": 0.08, "C": 0.06, "D": 0.04})
+    mandate = load_mandate("balanced-mandate-v1")
+
+    real_scan = optimizer.scan_for_contradictions
+    scan_spy = MagicMock(wraps=real_scan)
+    real_minimize = optimizer.minimize
+    minimize_spy = MagicMock(wraps=real_minimize)
+    monkeypatch.setattr(optimizer, "scan_for_contradictions", scan_spy)
+    monkeypatch.setattr(optimizer, "minimize", minimize_spy)
+
+    result = optimize_portfolio(
+        mu=mu,
+        sigma=sigma,
+        objective=Objective.MIN_VOLATILITY,
+        risk_free_rate=0.0,
+        universe=tickers,
+        mandate=mandate,
+    )
+
+    scan_spy.assert_called_once_with(mandate, tickers)
+    minimize_spy.assert_called_once()
+    assert result.diagnostics.converged is True
+    for ticker in tickers:
+        assert result.weights[ticker] == pytest.approx(0.25, abs=1e-4)
+
+
+def test_optimize_portfolio_with_mandate_none_never_calls_scan_for_contradictions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`optimize_portfolio(mandate=None)` never calls `scan_for_contradictions` -- proven via
+    an `assert_not_called()`-style spy, mirroring this module's existing
+    `test_optimize_portfolio_with_mandate_none_never_calls_verify_solution` precedent.
+    """
+    scan_spy = MagicMock(
+        side_effect=AssertionError("scan_for_contradictions should not have been called")
+    )
+    monkeypatch.setattr(optimizer, "scan_for_contradictions", scan_spy)
+
+    tickers = ("A", "B")
+    frame = pd.DataFrame({"A": [0.04, 0.01], "B": [0.01, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+
+    result = optimize_portfolio(
+        mu=mu,
+        sigma=sigma,
+        objective=Objective.MIN_VOLATILITY,
+        risk_free_rate=0.0,
+        universe=tickers,
+    )
+
+    scan_spy.assert_not_called()
+    assert result.weights["A"] == pytest.approx(0.25, abs=1e-4)
+    assert result.weights["B"] == pytest.approx(0.75, abs=1e-4)
+
+
+def test_optimize_portfolio_with_mandate_none_still_raises_optimizer_non_convergence_error_even_for_the_infeasibility_status(  # noqa: E501
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`mandate=None`: even SLSQP's own infeasibility-specific exit mode (`status=4`) still
+    raises `OptimizerNonConvergenceError`, never `MandateInfeasible` -- there is no mandate to
+    be infeasible against, so the new check must never fire without one.
+    """
+    tickers = ("A", "B")
+    frame = pd.DataFrame({"A": [0.04, 0.0], "B": [0.0, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+
+    def _fake_minimize(*args: Any, **kwargs: Any) -> _FakeInfeasibleResult:
+        return _FakeInfeasibleResult()
+
+    monkeypatch.setattr(optimizer, "minimize", _fake_minimize)
+
+    with pytest.raises(OptimizerNonConvergenceError, match="Inequality constraints incompatible"):
+        optimize_portfolio(
+            mu=mu,
+            sigma=sigma,
+            objective=Objective.MIN_VOLATILITY,
+            risk_free_rate=0.0,
+            universe=tickers,
+        )
+
+
+class _FakeNonConvergenceIterationLimitResult:
+    """`.success=False` but with a non-infeasibility SLSQP exit mode (`status=9`, "Iteration
+    limit reached") -- a non-convergence cause unrelated to feasibility.
+    """
+
+    def __init__(self) -> None:
+        self.success = False
+        self.message = "Iteration limit reached"
+        self.status = 9
+        self.nit = 100
+        self.x = np.array([0.5, 0.5])
+        self.fun = 1.23
+
+
+def test_optimize_portfolio_still_raises_optimizer_non_convergence_error_for_a_non_infeasibility_status_when_mandate_is_present(  # noqa: E501
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mandate-constrained solve whose SLSQP result reports a non-infeasibility exit mode
+    (`status=9`, "Iteration limit reached") still raises `OptimizerNonConvergenceError`, not
+    `MandateInfeasible` -- proving the two exception types are genuinely distinguished by
+    SLSQP's own status code, not conflated merely because a mandate happens to be present.
+    """
+    tickers = ("A", "B")
+    mandate = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION", type=RuleType.POSITION_UPPER_BOUND, limit=0.60, applies_to="*"
+            ),
+            MandateRule(
+                id="MIN_POSITION", type=RuleType.POSITION_LOWER_BOUND, limit=0.00, applies_to="*"
+            ),
+        ),
+    )
+    assert scan_for_contradictions(mandate, tickers) == ()
+
+    frame = pd.DataFrame({"A": [0.04, 0.0], "B": [0.0, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+
+    def _fake_minimize(*args: Any, **kwargs: Any) -> _FakeNonConvergenceIterationLimitResult:
+        return _FakeNonConvergenceIterationLimitResult()
+
+    monkeypatch.setattr(optimizer, "minimize", _fake_minimize)
+
+    with pytest.raises(OptimizerNonConvergenceError, match="Iteration limit reached"):
+        optimize_portfolio(
+            mu=mu,
+            sigma=sigma,
+            objective=Objective.MIN_VOLATILITY,
+            risk_free_rate=0.0,
+            universe=tickers,
+            mandate=mandate,
+        )

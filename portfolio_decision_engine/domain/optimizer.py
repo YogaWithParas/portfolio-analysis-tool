@@ -239,6 +239,126 @@ When `mandate is None`, `verify_solution` is never called — there is
 nothing to verify — leaving ticket 3.4's original `mandate=None` behavior
 byte-for-byte unchanged, exactly as ticket 3.5's own addendum already
 preserved it.
+
+=============================================================================
+BUILD_BACKLOG.md ticket 3.7b addendum — general infeasibility reporting
+=============================================================================
+
+Everything above this point (tickets 3.4, 3.5, 3.6) is unmodified by this
+addendum: the same objectives, non-convergence checks (`.success`,
+non-finite weights, `sum(w)` deviation), renormalization, and
+`verify_solution` post-solve check remain exactly as previously built and
+reviewed, reached in exactly the same order for exactly the same inputs.
+This addendum only adds two new, additive checks around them — one before
+`scipy.optimize.minimize` is ever called, one immediately after it returns
+— both guarded by `mandate is not None` and both raising the new
+`MandateInfeasible` exception, never altering any existing branch's own
+condition or message.
+
+MVP_SPEC.md AC-8, second sentence (this ticket's own scope — the first
+sentence is ticket 3.7a's, already built): "Any other solver infeasibility
+is reported as `MANDATE INFEASIBLE — NO COMPLIANT PORTFOLIO FOUND` with
+the active rules listed. No mandate rule is ever silently relaxed or
+discarded."
+
+--- Design: two distinct raise sites, one exception type -------------------
+
+Both new checks raise `MandateInfeasible` (TECH_SPEC.md §9's canonical
+domain-exception name — the first ticket to actually define it; see its
+own docstring immediately above it in this module). They are deliberately
+the *same* exception type, carrying two different message shapes, rather
+than two different exception types:
+
+  1. **Pre-solve, deterministic contradiction found.** Before `minimize`
+     is called at all, `optimize_portfolio` runs `domain/mandate.py`'s
+     `scan_for_contradictions` (ticket 3.7a, unmodified) over
+     `mandate`/`tickers`. If it returns any `ContradictionFinding`s,
+     `MandateInfeasible` is raised immediately, built from those
+     findings' own descriptions and rule ids — `scipy.optimize.minimize`
+     is never called in this case (proven directly by
+     `test_optimizer.py`'s `assert_not_called()`-style test). This is the
+     more spec-faithful reading of TECH_SPEC.md §6.1(a)'s own callout that
+     this class of infeasibility "is decidable without solving" — running
+     SLSQP against a self-contradictory bound set would be a wasted call
+     against an undefined problem, not a genuine solve attempt. The
+     message in this case does **not** contain the literal `MANDATE
+     INFEASIBLE — NO COMPLIANT PORTFOLIO FOUND` text: that literal text is
+     reserved for case 2 below, where the cause is genuinely unknown; here
+     the cause is known and named, which is a materially different, more
+     informative claim (this is proven directly, not merely described —
+     see `test_optimizer.py`'s own test asserting the pre-emption message
+     omits the generic literal and instead carries the scan's own rule
+     ids).
+  2. **Post-solve, no deterministic contradiction, solver reports
+     infeasible anyway.** This is this ticket's own specific, narrower
+     job (BUILD_BACKLOG.md's own row: "where the solver reports infeasible
+     and no deterministic contradiction was found"). Reached only when the
+     pre-solve scan above already found nothing (or case 1 above would
+     already have raised and this code would never run) and SLSQP's own
+     result reports `.success is False` with `.status == 4` — see "Design:
+     detecting infeasibility specifically" below for why `4` is the
+     detection signal used. The message contains the exact literal text
+     `MANDATE INFEASIBLE — NO COMPLIANT PORTFOLIO FOUND`, followed by
+     every rule in `mandate.rules` (id, type, limit, applies_to) via the
+     module-level `_format_active_rules` helper — impartially, in
+     `mandate.rules`'s own order, with no ranking, filtering, or "likely
+     cause" reasoning of any kind. This is this ticket's own direct,
+     code-level proof of AC-8's "do not claim a minimal conflicting
+     subset": `_format_active_rules` has no branch, sort-by-relevance, or
+     early-exit that could ever produce anything other than the full rule
+     list.
+
+--- Design: detecting infeasibility specifically -----------------------
+
+SLSQP's own result carries a `.status` integer alongside `.success` and
+`.message`. This is not this codebase's own invention — it directly
+reflects the exit-mode codes of the underlying Fortran SLSQP
+implementation `scipy.optimize.minimize(method="SLSQP")` wraps, which
+`scipy` has exposed unchanged for a long time (mode `0`: success; `1`:
+"Function evaluation required"; `4`: "Inequality constraints
+incompatible"; `9`: "Iteration limit reached"; etc — see
+`scipy.optimize.minimize`'s own SLSQP documentation for the full table).
+Mode `4` is SLSQP's own documented signal for exactly this situation: the
+solver's inequality constraints (here, the per-ticker box bounds derived
+from `mandate`) cannot be simultaneously satisfied — i.e. genuine
+infeasibility, not merely "ran out of iterations" (`9`) or some other
+non-convergence cause unrelated to feasibility. This module therefore uses
+`result.status == 4` directly as the infeasibility-specific signal, rather
+than the more conservative fallback of treating *any* non-convergence as a
+feasibility question once a `mandate` is present — that fallback was
+considered and rejected here specifically because it would make
+`MandateInfeasible` swallow every non-convergence case indiscriminately
+whenever a mandate happens to be present (e.g. a genuine iteration-limit
+non-convergence that has nothing to do with feasibility), which the
+Backward-compatibility requirement below explicitly forbids. `getattr(
+result, "status", None)` (not a bare `result.status`) is used defensively
+so a future/alternate solver result object lacking `.status` entirely
+falls through to the original, unmodified `OptimizerNonConvergenceError`
+check rather than raising an `AttributeError`.
+
+--- Design: backward compatibility — nothing existing is disturbed --------
+
+Both new checks are additive code inserted immediately *before* an
+existing, completely unmodified line (`result = minimize(...)` for check
+1; `if not result.success:` for check 2) — neither existing line, nor
+anything inside the block that line introduces, is edited. Three
+consequences, each directly tested in `test_optimizer.py`:
+
+  1. `optimize_portfolio(mandate=None)` is completely unaffected: both new
+     checks are guarded by `mandate is not None` and never evaluate their
+     bodies otherwise — there is nothing to be infeasible about without a
+     mandate.
+  2. A `mandate`-constrained solve that genuinely converges is completely
+     unaffected: check 1 only fires when `scan_for_contradictions` returns
+     a non-empty result (a well-formed mandate returns `()`, per that
+     function's own docstring), and check 2 only fires inside `if not
+     result.success` territory that a converged solve never enters.
+  3. `OptimizerNonConvergenceError` remains the correct, reachable
+     exception for a non-convergence that is genuinely not a feasibility
+     issue (`result.status != 4`), even when a mandate is present — check
+     2's own condition requires `result.status == 4` specifically; any
+     other status value falls through unchanged to the original
+     `OptimizerNonConvergenceError` raise immediately below it.
 """
 
 from __future__ import annotations
@@ -262,6 +382,7 @@ from portfolio_decision_engine.domain.mandate import (
     RuleStatus,
     evaluate_mandate,
     merged_position_bounds,
+    scan_for_contradictions,
 )
 from portfolio_decision_engine.domain.portfolio import UniverseMismatch, Weights
 
@@ -283,6 +404,14 @@ _MAX_TOLERATED_WEIGHT_SUM_CORRECTION = 1e-6
 # imprecision around a bound it genuinely satisfies, rather than a real
 # mandate violation.
 _POST_SOLVE_CONSTRAINT_TOLERANCE = 1e-6
+
+# See this module's docstring, "BUILD_BACKLOG.md ticket 3.7b addendum",
+# "Design: detecting infeasibility specifically". SLSQP's own documented
+# exit-mode code for "Inequality constraints incompatible" -- the
+# underlying Fortran SLSQP implementation's own signal for genuine
+# infeasibility, distinct from other non-convergence causes (e.g. mode 9,
+# "Iteration limit reached").
+_SLSQP_INEQUALITY_CONSTRAINTS_INCOMPATIBLE_STATUS = 4
 
 
 class Objective(Enum):
@@ -344,6 +473,57 @@ class PostSolveConstraintViolationError(ValueError):
     own `affected_tickers`/`measured_value` shape, so the error names
     specifics rather than merely "something's wrong".
     """
+
+
+class MandateInfeasible(ValueError):
+    """No compliant portfolio exists for a `MandateSpec` — TECH_SPEC.md §9's canonical name.
+
+    BUILD_BACKLOG.md ticket 3.7b / MVP_SPEC.md AC-8's second sentence. See
+    this module's docstring, "BUILD_BACKLOG.md ticket 3.7b addendum", for
+    the full design reasoning. Raised from exactly two sites inside
+    `optimize_portfolio`, both only when `mandate is not None`:
+
+      1. **Pre-solve, deterministic contradiction found** (before
+         `scipy.optimize.minimize` is ever called) — the message is built
+         from `domain/mandate.py`'s `scan_for_contradictions` (ticket
+         3.7a, unmodified) own findings: their `contradiction_class` and
+         `description`, naming the specific contradicting rule ids. Does
+         **not** contain the literal `MANDATE INFEASIBLE — NO COMPLIANT
+         PORTFOLIO FOUND` text — that text specifically signals case 2,
+         where the cause is unknown; here it is known and named.
+      2. **Post-solve, no deterministic contradiction, solver reports
+         infeasible anyway** (SLSQP's own `.status == 4`, "Inequality
+         constraints incompatible") — the message contains the exact
+         literal text `MANDATE INFEASIBLE — NO COMPLIANT PORTFOLIO
+         FOUND`, followed by every rule in `mandate.rules` (id, type,
+         limit, applies_to), listed impartially via `_format_active_rules`
+         — never a claimed minimal conflicting subset (TECH_SPEC.md
+         §6.1(b)).
+
+    Distinct from `OptimizerNonConvergenceError`: an SLSQP non-convergence
+    whose `.status` is anything other than `4`, or that occurs when
+    `mandate is None`, still raises `OptimizerNonConvergenceError` exactly
+    as ticket 3.4 originally built it — this exception does not replace
+    that one for every non-convergence case, only the feasibility-specific
+    one.
+    """
+
+
+def _format_active_rules(mandate: MandateSpec) -> str:
+    """Every rule in `mandate.rules`, impartially, in `mandate.rules`'s own order.
+
+    Used only by `MandateInfeasible`'s case-2 (post-solve, no known cause)
+    raise site below. This is this ticket's own direct, code-level proof of
+    AC-8's "do not claim a minimal conflicting subset": this function
+    contains no filtering, ranking, sorting-by-relevance, or early-exit of
+    any kind — it iterates `mandate.rules` exactly once, in the order the
+    `MandateSpec` itself lists them, and names every one.
+    """
+    return "; ".join(
+        f"id={rule.id!r} type={rule.type.value!r} limit={rule.limit!r} "
+        f"applies_to={rule.applies_to!r}"
+        for rule in mandate.rules
+    )
 
 
 @dataclass(frozen=True)
@@ -558,6 +738,15 @@ def optimize_portfolio(
     AC-6 (MVP_SPEC.md) applies to a solution constrained against a
     `MandateSpec`; there is nothing to verify otherwise.
 
+    Raises `MandateInfeasible` when `mandate` is supplied and either: (a)
+    `domain/mandate.py`'s `scan_for_contradictions` finds a deterministic
+    contradiction before any solve is attempted (`scipy.optimize.minimize`
+    is never called in this case), or (b) SLSQP itself reports its
+    documented infeasibility exit mode (`.status == 4`) and no
+    deterministic contradiction was found — see `MandateInfeasible`'s own
+    docstring and this module's "BUILD_BACKLOG.md ticket 3.7b addendum"
+    docstring section for the full reasoning and exact message shapes.
+
     Otherwise returns an `OptimizationResult` whose `.weights` have been
     uniformly, boundedly renormalized to sum to exactly 1.0 — see this
     module's docstring, "Design: bounded renormalization, not silent
@@ -578,6 +767,25 @@ def optimize_portfolio(
     n = len(tickers)
     if n == 0:
         raise ValueError("optimize_portfolio requires at least one ticker in universe")
+
+    # BUILD_BACKLOG.md ticket 3.7b addendum -- pre-solve deterministic
+    # contradiction pre-emption. See MandateInfeasible's own docstring,
+    # case 1, and this module's "BUILD_BACKLOG.md ticket 3.7b addendum"
+    # docstring section, for the full reasoning. Never runs when mandate
+    # is None -- nothing to scan.
+    if mandate is not None:
+        contradictions = scan_for_contradictions(mandate, tickers)
+        if contradictions:
+            findings_description = "; ".join(
+                f"[{finding.contradiction_class.value}] {finding.description}"
+                for finding in contradictions
+            )
+            raise MandateInfeasible(
+                f"mandate={mandate.mandate_id!r} is contradictory within the supported rule "
+                f"grammar -- the deterministic contradiction scan found "
+                f"{len(contradictions)} finding(s) before any solve was attempted: "
+                f"{findings_description}"
+            )
 
     # Deterministic starting point, derived from the input (n), never
     # randomised — TECH_SPEC.md §6.4.
@@ -609,6 +817,30 @@ def optimize_portfolio(
         bounds=bounds,
         constraints=constraints,
     )
+
+    # BUILD_BACKLOG.md ticket 3.7b addendum -- general infeasibility
+    # reporting. See MandateInfeasible's own docstring, case 2, and this
+    # module's "BUILD_BACKLOG.md ticket 3.7b addendum" docstring section,
+    # for the full reasoning. Only reachable when mandate is not None and
+    # SLSQP's own result reports its documented infeasibility exit mode
+    # (status == 4). The pre-solve scan above already ran and found
+    # nothing, or this line would never have been reached (see case 1) --
+    # so this genuinely is "no deterministic contradiction was found" per
+    # AC-8's own second sentence.
+    if (
+        mandate is not None
+        and not result.success
+        and getattr(result, "status", None) == _SLSQP_INEQUALITY_CONSTRAINTS_INCOMPATIBLE_STATUS
+    ):
+        raise MandateInfeasible(
+            "MANDATE INFEASIBLE — NO COMPLIANT PORTFOLIO FOUND "
+            f"(mandate={mandate.mandate_id!r}): SLSQP reported its own inequality-constraints-"
+            f"incompatible exit mode (status=4, message={result.message!r}) and the "
+            "deterministic contradiction scan (run before this solve was attempted) found no "
+            "decidable cause. This message does not, and must not, claim a minimal conflicting "
+            "subset of rules (TECH_SPEC.md §6.1(b)) -- every active rule is listed impartially. "
+            f"Active rules: {_format_active_rules(mandate)}"
+        )
 
     if not result.success:
         raise OptimizerNonConvergenceError(
