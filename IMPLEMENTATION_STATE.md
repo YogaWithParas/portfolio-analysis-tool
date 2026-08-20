@@ -10,13 +10,13 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 
 ```
 ACTIVE_TICKET:              1.6
-STATUS:                     PENDING
-BASELINE_COMMIT:            (to be set when 1.6 starts)
+STATUS:                     BUILDING
+BASELINE_COMMIT:            9867c0a55faca76a754683ccd48e1847f9335e4a
 REVIEW_CYCLE:               0
 LAST_DETERMINISTIC_RESULT:  PASS (ticket 1.5) — `.venv/Scripts/python.exe -m pytest -q` (exit 0, 81 passed; `domain/analytics.py` at 97% — 2 lines uncovered: line 286 pre-existing from ticket 1.4's `realized_cagr` empty-series guard, line 574 `CovarianceIntegrityError`'s raise, documented as mathematically unreachable for well-formed Ledoit-Wolf input and exercised only via a direct exception-type test); `.venv/Scripts/python.exe -m ruff check .` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 27 source files"). All re-run independently by the coordinator.
 LAST_REVIEW_RESULT:         PASS (ticket 1.5) — no blocking findings; 2 minor non-blocking findings (F1: `CovarianceIntegrityError` is a sixth domain exception type beyond TECH_SPEC §9's five named ones — defensible per its docstring reasoning, low practical risk since the raising path is mathematically unreachable for well-formed input; F2: stray untracked `_scratch_check.py` from an earlier session should be deleted — coordinator's own `rm` attempt was denied by the permission layer, file is untracked/harmless and left for the human to clean up)
 LAST_PASSED_TICKET:         1.5
-LAST_COMMIT:                (set after this commit; see ticket log)
+LAST_COMMIT:                9867c0a55faca76a754683ccd48e1847f9335e4a — "ticket 1.5: Sigma per COV_LW_ANN (Ledoit-Wolf), ticker-labelled both axes"
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
