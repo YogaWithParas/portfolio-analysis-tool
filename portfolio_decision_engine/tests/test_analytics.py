@@ -1,6 +1,7 @@
-"""Tests for BUILD_BACKLOG.md ticket 1.3 — returns and mu per `RET_ARITH_ANN`.
+"""Tests for BUILD_BACKLOG.md tickets 1.3 and 1.4 — analytics.py.
 
-Acceptance criterion: "Matches a hand-computed 5-row example to 1e-10."
+Ticket 1.3 acceptance criterion: "Matches a hand-computed 5-row example
+to 1e-10."
 
 TECH_SPEC.md §2: `RET_ARITH_ANN` = "mean(daily simple returns) x 252".
 TECH_SPEC.md §4 STAGE 3 PROCESS: "Compute daily simple returns; drop
@@ -18,6 +19,28 @@ the first row only; estimate mu per RET_ARITH_ANN". This module tests:
 4. `ExpectedReturns` is genuinely ticker-labelled, never positional.
 5. `RET_ARITH_ANN` and `TRADING_DAYS` are referenced by identity from
    `conventions.py`, not restated.
+
+Ticket 1.4 acceptance criterion: "Matches a hand-computed example; a
+test asserts it is *not* equal to `Sum_i w_i . CAGR_i` — V1's error,
+pinned as a regression." Sections 6-9 below test `realized_cagr()` and
+`daily_rebalanced_portfolio_returns()`:
+
+6. The hand-computed example: a two-asset, daily-rebalanced portfolio
+   whose exact growth factor is derived via `fractions.Fraction`
+   (exact rational compounding), then annualised via a raw `**`
+   computation written independently in the test (not by calling
+   `realized_cagr`), matched to 1e-9.
+7. The mandatory regression test pinning V1's exact historical bug:
+   the correct, compounded, daily-rebalanced portfolio
+   `RET_CAGR_REALIZED` is asserted to differ *substantially* from the
+   naive `Sum_i w_i . CAGR_i` (each `CAGR_i` independently compounded
+   on that asset's own return series) — V1's actual formula.
+8. `daily_rebalanced_portfolio_returns` correctness/invariants: matches
+   `Sum_i w_i . r_i,t` per day; raises `UniverseMismatch` on a
+   ticker-label mismatch; propagates (never silently drops) a NaN.
+9. `RealizedCAGR`/`realized_cagr` edge cases and identity: zero/negative
+   growth and non-positive calendar span both raise `ValueError`;
+   `RealizedCAGR.convention is RET_CAGR_REALIZED`.
 """
 
 from __future__ import annotations
@@ -30,12 +53,17 @@ import pytest
 from portfolio_decision_engine.domain import conventions
 from portfolio_decision_engine.domain.analytics import (
     RET_ARITH_ANN,
+    RET_CAGR_REALIZED,
     TRADING_DAYS,
     ExpectedReturns,
+    RealizedCAGR,
     ReturnSet,
+    daily_rebalanced_portfolio_returns,
     daily_simple_returns,
     expected_returns,
+    realized_cagr,
 )
+from portfolio_decision_engine.domain.portfolio import UniverseMismatch, Weights
 
 
 def _dates(n: int) -> pd.DatetimeIndex:
@@ -283,3 +311,305 @@ def test_ret_arith_ann_and_trading_days_are_the_same_objects_as_in_conventions_m
 def test_expected_returns_records_the_ret_arith_ann_convention_by_identity() -> None:
     """`ExpectedReturns.convention` is the actual `RET_ARITH_ANN` object, not a copy/restatement."""
     assert ExpectedReturns.convention is conventions.RET_ARITH_ANN
+
+
+# ============================================================================
+# Ticket 1.4 — RET_CAGR_REALIZED (realized_cagr, daily_rebalanced_portfolio_returns)
+# ============================================================================
+
+
+def _quarterly_dates() -> pd.DatetimeIndex:
+    """Five quarterly dates spanning exactly one calendar year (2023-01-01..2024-01-01).
+
+    Deliberately spaced apart (rather than daily) so a small, four-return
+    hand-computed example spans a plausible ~1-year calendar window —
+    keeping the calendar-span annualisation exponent (`365.25 /
+    calendar_days_elapsed`) close to 1, which keeps floating-point
+    rounding in the underlying (non-exact-binary) decimal prices from
+    being amplified into a visible discrepancy once raised to a large
+    power. 2023 is not a leap year, so this span is exactly 365 days
+    from 2023-01-01 to 2024-01-01.
+    """
+    return pd.DatetimeIndex(
+        ["2023-01-01", "2023-04-01", "2023-07-01", "2023-10-01", "2024-01-01"]
+    )
+
+
+# --- 6. The hand-computed example -------------------------------------------
+
+
+def test_realized_cagr_of_daily_rebalanced_portfolio_matches_a_hand_computed_example() -> None:
+    """AC (ticket 1.4): "Matches a hand-computed example."
+
+    Two tickers, each growing (or shrinking) at an exact constant rate
+    every period:
+
+        TICKER_A: +10% every period  -> prices 100, 110, 121, 133.1, 146.41
+        TICKER_B:  -5% every period  -> prices 100, 95, 90.25, 85.7375, 81.450625
+
+    Weights: 0.5 / 0.5. Under daily (here: per-period) rebalancing to
+    fixed target weights, the portfolio's return each period is exactly
+    the simple weighted sum of the two constituent returns (no drift
+    term — see `daily_rebalanced_portfolio_returns`'s docstring):
+
+        r_portfolio = 0.5 x (1/10) + 0.5 x (-1/20) = 1/20 - 1/40 = 1/40 = 0.025
+
+    This is the same every period (both constituent returns are
+    constant), so the cumulative growth factor over the 4 periods is,
+    as an exact `Fraction` (rational arithmetic, no floating-point
+    rounding):
+
+        growth = (1 + 1/40)^4 = (41/40)^4 = 41^4 / 40^4 = 2825761 / 2560000
+               = 1.103812890625  (exact decimal — 2560000 = 2^13 x 5^7 x ...
+                 handles this particular fraction exactly in decimal)
+
+    The four return dates span 2023-04-01 (first quarterly return) to
+    2024-01-01 (last), which is 275 calendar days (verified directly by
+    `pandas.Timestamp` subtraction — ordinary calendar arithmetic, not
+    part of the compounding logic under test). Annualising by calendar
+    span (TECH_SPEC.md §2, NOT `TRADING_DAYS.value` — see
+    `analytics.py`'s module docstring):
+
+        years_elapsed = 275 / 365.25
+        CAGR = growth ** (1 / years_elapsed) - 1
+             = growth ** (365.25 / 275) - 1
+
+    The `growth ** (...)` exponentiation itself is irrational in
+    general and cannot be done with exact `Fraction` arithmetic, so
+    that final step is computed here with plain Python `**` — a
+    calculation path written independently in this test, not by
+    calling `realized_cagr()` and trusting it.
+    """
+    dates = _quarterly_dates()
+    prices = pd.DataFrame(
+        {
+            "TICKER_A": [100.0, 110.0, 121.0, 133.1, 146.41],
+            "TICKER_B": [100.0, 95.0, 90.25, 85.7375, 81.450625],
+        },
+        index=dates,
+    )
+    weights = Weights.for_universe(
+        ["TICKER_A", "TICKER_B"], {"TICKER_A": 0.5, "TICKER_B": 0.5}
+    )
+
+    # --- independent hand-derived reference ---
+    exact_period_return = Fraction(1, 2) * Fraction(1, 10) + Fraction(1, 2) * Fraction(-1, 20)
+    assert exact_period_return == Fraction(1, 40)
+
+    exact_growth = (1 + exact_period_return) ** 4
+    assert exact_growth == Fraction(2825761, 2560000)
+    growth_float = float(exact_growth)
+    assert growth_float == pytest.approx(1.103812890625, abs=1e-12)
+
+    return_dates = dates[1:]  # first price row is dropped by daily_simple_returns
+    calendar_days_elapsed = (return_dates[-1] - return_dates[0]).days
+    assert calendar_days_elapsed == 275
+
+    years_elapsed = calendar_days_elapsed / 365.25
+    reference_cagr = growth_float ** (1.0 / years_elapsed) - 1.0
+
+    # --- implementation under test ---
+    returns = daily_simple_returns(prices)
+    portfolio_returns = daily_rebalanced_portfolio_returns(returns, weights)
+    result = realized_cagr(portfolio_returns)
+
+    assert isinstance(result, RealizedCAGR)
+    assert result.value == pytest.approx(reference_cagr, abs=1e-9)
+
+
+# --- 7. The mandatory regression test pinning V1's exact bug ----------------
+
+
+def test_correct_portfolio_cagr_differs_from_v1s_naive_weighted_sum_of_per_asset_cagr() -> None:
+    """AC (ticket 1.4): "a test asserts it is *not* equal to `Sum_i w_i . CAGR_i` — V1's error."
+
+    `research/V1_AUDIT.md`: V1 computed portfolio return as
+    `np.dot(normalized_weights, list(cagr.values()))` — i.e.
+    `Sum_i w_i . CAGR_i`, the weighted average of each asset's own,
+    independently-compounded geometric return. Geometric returns are
+    not linear in weights (Jensen's inequality / volatility drag), so
+    this is not the CAGR of any actual portfolio; V1_AUDIT.md's real
+    example found the two bases 1.48-2.60 percentage points apart.
+
+    Two tickers with alternating, substantially different daily returns
+    (so each has real volatility, not a flat trend) over a 40-day
+    (39-return) window:
+
+        TICKER_X: alternates +8% / -3%
+        TICKER_Y: alternates -6% / +9%
+
+    Weights 0.5 / 0.5. This test computes:
+
+    (a) the CORRECT `RET_CAGR_REALIZED`: `realized_cagr()` applied to
+        the actual daily-rebalanced portfolio return series built by
+        `daily_rebalanced_portfolio_returns()`;
+    (b) V1's NAIVE formula: `Sum_i w_i . CAGR_i`, where each `CAGR_i`
+        is `realized_cagr()` applied to that ticker's own return series
+        independently (a different, legitimate call site from (a) — not
+        the same computation reused).
+
+    and asserts they differ by a substantial, non-rounding-noise
+    margin, permanently pinning V1's historical bug as a regression.
+
+    Note: because the window is only 38 calendar days, calendar-span
+    annualisation (dividing by `38/365.25`) extrapolates these large
+    daily swings into large annualised percentages on both sides of the
+    comparison. That is an expected, correct consequence of the
+    calendar-span annualisation convention applied to a short, volatile
+    window -- not a realism claim about actual portfolio returns -- and
+    it does not affect the validity of the inequality being tested.
+    """
+    n_periods = 39
+    x_period_returns = [0.08 if i % 2 == 0 else -0.03 for i in range(n_periods)]
+    y_period_returns = [-0.06 if i % 2 == 0 else 0.09 for i in range(n_periods)]
+
+    x_prices = [100.0]
+    for r in x_period_returns:
+        x_prices.append(x_prices[-1] * (1.0 + r))
+    y_prices = [100.0]
+    for r in y_period_returns:
+        y_prices.append(y_prices[-1] * (1.0 + r))
+
+    dates = pd.date_range("2023-01-01", periods=n_periods + 1, freq="D")
+    prices = pd.DataFrame({"TICKER_X": x_prices, "TICKER_Y": y_prices}, index=dates)
+    weights = Weights.for_universe(
+        ["TICKER_X", "TICKER_Y"], {"TICKER_X": 0.5, "TICKER_Y": 0.5}
+    )
+
+    returns = daily_simple_returns(prices)
+
+    # (a) correct: compounded, daily-rebalanced portfolio CAGR
+    portfolio_returns = daily_rebalanced_portfolio_returns(returns, weights)
+    correct_portfolio_cagr = realized_cagr(portfolio_returns).value
+
+    # (b) V1's naive formula: Sum_i w_i . CAGR_i (each compounded on its OWN series)
+    cagr_x = realized_cagr(returns.for_ticker("TICKER_X")).value
+    cagr_y = realized_cagr(returns.for_ticker("TICKER_Y")).value
+    v1_naive_weighted_sum = weights["TICKER_X"] * cagr_x + weights["TICKER_Y"] * cagr_y
+
+    difference = abs(correct_portfolio_cagr - v1_naive_weighted_sum)
+
+    # V1_AUDIT.md's real-world example differed by 1.48-2.60 percentage
+    # points (0.0148-0.0260 in decimal terms). 0.01 (one percentage
+    # point) is comfortably below that and far above any plausible
+    # floating-point rounding noise (which would be ~1e-9 or smaller).
+    assert difference > 0.01
+    assert correct_portfolio_cagr != pytest.approx(v1_naive_weighted_sum, rel=1e-6, abs=1e-9)
+
+
+# --- 8. daily_rebalanced_portfolio_returns correctness/invariants ----------
+
+
+def test_daily_rebalanced_portfolio_returns_matches_the_simple_weighted_sum_per_day() -> None:
+    """Each day's portfolio return is exactly `Sum_i w_i . r_i,t` — verified per row."""
+    dates = _dates(4)
+    prices = pd.DataFrame(
+        {
+            "TICKER_A": [100.0, 108.0, 101.0, 115.0],
+            "TICKER_B": [50.0, 49.0, 52.5, 50.0],
+        },
+        index=dates,
+    )
+    weights = Weights.for_universe(
+        ["TICKER_A", "TICKER_B"], {"TICKER_A": 0.3, "TICKER_B": 0.7}
+    )
+
+    returns = daily_simple_returns(prices)
+    portfolio_returns = daily_rebalanced_portfolio_returns(returns, weights)
+
+    ret_a = returns.for_ticker("TICKER_A")
+    ret_b = returns.for_ticker("TICKER_B")
+    for i in range(len(portfolio_returns)):
+        expected_row = 0.3 * ret_a.iloc[i] + 0.7 * ret_b.iloc[i]
+        assert portfolio_returns.iloc[i] == pytest.approx(expected_row, abs=1e-12)
+
+
+def test_daily_rebalanced_portfolio_returns_raises_on_ticker_mismatch() -> None:
+    """A `Weights` universe that does not exactly match the return set's tickers raises."""
+    prices = pd.DataFrame(
+        {
+            "TICKER_A": [100.0, 105.0, 100.0, 110.0, 99.0],
+            "TICKER_B": [200.0, 220.0, 198.0, 220.0, 242.0],
+        },
+        index=_dates(5),
+    )
+    returns = daily_simple_returns(prices)
+    mismatched_weights = Weights({"TICKER_A": 0.5, "TICKER_C": 0.5})
+
+    with pytest.raises(UniverseMismatch):
+        daily_rebalanced_portfolio_returns(returns, mismatched_weights)
+
+
+def test_daily_rebalanced_portfolio_returns_propagates_a_nan_rather_than_dropping_it() -> None:
+    """CLAUDE.md: never silently drop/reweight an asset — a missing return yields NaN, not 0.
+
+    If the implementation used `.sum(skipna=True)` (pandas' default),
+    a NaN in one ticker's return on a given day would be silently
+    treated as a zero contribution, effectively and invisibly
+    reweighting the portfolio onto the remaining asset(s) for that day.
+    """
+    prices = pd.DataFrame(
+        {
+            "TICKER_A": [100.0, 105.0, 100.0, 110.0, 99.0],
+            "TICKER_B": [200.0, 220.0, float("nan"), 220.0, 242.0],
+        },
+        index=_dates(5),
+    )
+    weights = Weights.for_universe(
+        ["TICKER_A", "TICKER_B"], {"TICKER_A": 0.5, "TICKER_B": 0.5}
+    )
+
+    returns = daily_simple_returns(prices)
+    portfolio_returns = daily_rebalanced_portfolio_returns(returns, weights)
+
+    # TICKER_B's price is NaN at original index 2, which makes its
+    # return rows at .iloc[1] and .iloc[2] (after the first row drop) NaN.
+    assert pd.isna(portfolio_returns.iloc[1])
+    assert pd.isna(portfolio_returns.iloc[2])
+    assert not pd.isna(portfolio_returns.iloc[0])
+    assert not pd.isna(portfolio_returns.iloc[3])
+
+
+# --- 9. RealizedCAGR / realized_cagr edge cases and identity ---------------
+
+
+def test_realized_cagr_raises_value_error_for_a_non_positive_calendar_span() -> None:
+    """A return series whose first and last dates coincide has no well-defined CAGR."""
+    single_date = pd.DatetimeIndex(["2024-01-02"])
+    returns = pd.Series([0.05], index=single_date)
+
+    with pytest.raises(ValueError):
+        realized_cagr(returns)
+
+
+def test_realized_cagr_raises_value_error_for_a_non_positive_growth_factor() -> None:
+    """A -100%-or-worse cumulative return (value wiped out) has no well-defined CAGR."""
+    dates = _dates(3)
+    # A single -100% return anywhere collapses the cumulative growth factor to <= 0.
+    returns = pd.Series([-1.0, 0.05], index=dates[1:])
+
+    with pytest.raises(ValueError):
+        realized_cagr(returns)
+
+
+def test_realized_cagr_raises_value_error_for_a_nan_return_rather_than_propagating_nan() -> None:
+    """A NaN anywhere in the return series must raise, not silently yield a NaN CAGR."""
+    dates = _dates(3)
+    returns = pd.Series([0.05, float("nan")], index=dates[1:])
+
+    with pytest.raises(ValueError):
+        realized_cagr(returns)
+
+
+def test_realized_cagr_records_the_ret_cagr_realized_convention_by_identity() -> None:
+    """`RealizedCAGR.convention` is the actual `RET_CAGR_REALIZED` object, not a restatement."""
+    assert RealizedCAGR.convention is conventions.RET_CAGR_REALIZED
+    assert RET_CAGR_REALIZED is conventions.RET_CAGR_REALIZED
+
+
+def test_realized_cagr_result_repr_names_the_value_and_marks_it_backward_looking() -> None:
+    """`repr(RealizedCAGR(...))` makes the backward-looking label visible, not just documented."""
+    result = RealizedCAGR(value=0.15)
+
+    assert "backward_looking=True" in repr(result)
+    assert "0.15" in repr(result)

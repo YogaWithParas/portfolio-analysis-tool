@@ -30,14 +30,86 @@ indexed by date, one column per ticker, values being split- and
 dividend-adjusted close prices (per `PRICE_ADJ`). This is the shape
 `PriceSet` will eventually wrap once the `adapters/`/`PriceProvider`
 port exists (ticket 2.1+); this ticket is not blocked on that.
+
+--- BUILD_BACKLOG.md ticket 1.4 -- `RET_CAGR_REALIZED` -----------------
+
+Ticket 1.4 adds `realized_cagr()` and `daily_rebalanced_portfolio_returns()`
+below, plus the `RealizedCAGR` result type. This directly repairs the
+highest-severity defect in `research/V1_AUDIT.md`: V1 computed
+"portfolio return" as `np.dot(normalized_weights, list(cagr.values()))`
+-- i.e. `Sum_i w_i . CAGR_i`, the weighted average of each asset's own
+*geometric* return. Geometric returns are not linear in weights, so
+that quantity is not the CAGR of any actual portfolio, and V1 also
+plotted it against an arithmetic-basis efficient frontier on the same
+axis, displacing the portfolio marker by 78% of the plotted y-range.
+
+TECH_SPEC.md §2 defines `RET_CAGR_REALIZED` at the *portfolio* level
+("Compounded daily-rebalanced portfolio return series, annualised by
+calendar span"), and this ticket's acceptance criterion requires
+proving that quantity differs from V1's `Sum_i w_i . CAGR_i` -- which
+is inherently a portfolio-level, multi-asset, weights-aware comparison.
+But TECH_SPEC.md §4 STAGE 3's INPUT row is `PriceSet, RunConfig` only
+-- it does not receive `Weights` -- and STAGE 3's PROCESS step
+describes computing `RET_CAGR_REALIZED` "per asset". This module
+resolves that tension by implementing one general, reusable mechanism
+rather than picking a single reading:
+
+  - `realized_cagr(returns)` compounds *any* dated daily return series
+    (with its own `DatetimeIndex`) into a calendar-span-annualised
+    CAGR. Applied to a single asset's own `ReturnSet.for_ticker(...)`
+    series, it satisfies STAGE 3's literal "per asset" scope -- no
+    weights involved, matching STAGE 3's actual input contract.
+  - `daily_rebalanced_portfolio_returns(returns, weights)` combines
+    per-asset daily returns into a single daily-rebalanced portfolio
+    return series, using `Weights` (ticket 1.2, `domain/portfolio.py`).
+    Passing that series to `realized_cagr()` gives the portfolio-level
+    reading TECH_SPEC.md §2's definition and this ticket's acceptance
+    criterion require. Building this weights-aware helper here is not
+    scope creep: the acceptance criterion ("a test asserts it is *not*
+    equal to `Sum_i w_i . CAGR_i`") cannot be satisfied without
+    constructing an actual daily-rebalanced portfolio return series to
+    compound, and `Weights` already exists for exactly this purpose.
+
+`RET_CAGR_REALIZED` is explicitly a *backward-looking* statistic
+(TECH_SPEC.md §2: "Backward-looking analytics table only. Never
+plotted on the plane.") -- `RET_ARITH_ANN`/`ExpectedReturns` remains
+the only convention permitted on the risk/return plane. `RealizedCAGR`
+is a distinct type from `ExpectedReturns` specifically so a caller
+cannot mix the two up merely because both ultimately hold a float.
+
+Annualisation basis: `RET_CAGR_REALIZED` is annualised by **calendar
+span**, not by `TRADING_DAYS.value`/trading-day count -- a materially
+different mechanism from `RET_ARITH_ANN`'s trading-day annualisation,
+per TECH_SPEC.md §2's "annualised by calendar span" wording. Concretely,
+`realized_cagr()` uses the elapsed calendar days between the *return
+series's own* first and last dates (`returns.index[0]` and
+`returns.index[-1]`), divided by 365.25 to get elapsed years. This is a
+deliberate, documented choice among the calendar-time-basis
+alternatives `research/V1_AUDIT.md` flags as worth being explicit about
+(calendar-time vs. observation-count, and the exact date endpoints
+used): it does not additionally count the one price observation prior
+to the first return date (needed only to compute that first return
+itself, per `daily_simple_returns`'s "drop the first row only") as
+elapsed time. For any realistic multi-year lookback window this is
+immaterial (one day out of hundreds/thousands); for very short windows
+it is a small, one-interval understatement of elapsed time -- never an
+overstatement, and never a silent trading-day/calendar-day conflation.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import ClassVar
+
 import pandas as pd
 
-from portfolio_decision_engine.domain.conventions import RET_ARITH_ANN, TRADING_DAYS
-from portfolio_decision_engine.domain.portfolio import TickerLabelled
+from portfolio_decision_engine.domain.conventions import (
+    RET_ARITH_ANN,
+    RET_CAGR_REALIZED,
+    TRADING_DAYS,
+    Convention,
+)
+from portfolio_decision_engine.domain.portfolio import TickerLabelled, Weights
 
 
 class ReturnSet:
@@ -142,3 +214,131 @@ def expected_returns(returns: ReturnSet) -> ExpectedReturns:
     return ExpectedReturns(
         {str(ticker): float(value) for ticker, value in annualised_mu.items()}
     )
+
+
+@dataclass(frozen=True)
+class RealizedCAGR:
+    """A single `RET_CAGR_REALIZED` value -- explicitly backward-looking.
+
+    TECH_SPEC.md §2: "Backward-looking analytics table only. Never
+    plotted on the plane." This is a distinct type from `ExpectedReturns`
+    (which carries `RET_ARITH_ANN`, "the only convention permitted on
+    the risk/return plane") precisely so a `RealizedCAGR` value cannot
+    be mistaken for a plane-eligible expected return merely because
+    both ultimately wrap a float -- the type itself carries the label,
+    not only a docstring a caller could ignore.
+
+    `.value` is the compounded, calendar-span-annualised CAGR (a plain
+    float; e.g. `0.15` for 15%). `.convention` is always the actual
+    `RET_CAGR_REALIZED` object from `conventions.py`, referenced by
+    identity, exposed as a class attribute (same pattern as
+    `ExpectedReturns.convention`) since every instance carries the same
+    convention identity.
+    """
+
+    value: float
+
+    convention: ClassVar[Convention] = RET_CAGR_REALIZED
+
+    def __repr__(self) -> str:
+        return f"RealizedCAGR(value={self.value!r}, backward_looking=True)"
+
+
+def realized_cagr(returns: pd.Series) -> RealizedCAGR:
+    """Compute `RET_CAGR_REALIZED` from a single dated daily return series.
+
+    `returns`: a `pandas.Series` of daily simple (or daily-rebalanced
+    portfolio) returns, indexed by date (a `DatetimeIndex` or anything
+    date-comparable) -- the "return series and its associated dates"
+    this function operates on. Works identically whether `returns` is
+    one asset's own series (`ReturnSet.for_ticker(ticker)`, satisfying
+    STAGE 3's "per asset" scope) or a daily-rebalanced portfolio return
+    series built by `daily_rebalanced_portfolio_returns()` below -- the
+    compounding and annualisation mathematics are the same either way;
+    only the input series differs.
+
+    Compounding: the cumulative growth factor is the product of
+    `(1 + r)` over every row of `returns` -- i.e. `prod(1 + r_t)`,
+    which telescopes to `final_value / initial_value` for the
+    corresponding price/value path. This is *compounded*, not summed,
+    unlike `RET_ARITH_ANN`'s arithmetic mean.
+
+    Annualisation: by **calendar span**, not `TRADING_DAYS.value`. Uses
+    the elapsed calendar days between `returns.index[0]` and
+    `returns.index[-1]`, divided by 365.25 -- see this module's
+    docstring for the documented rationale for using the return
+    series's own date endpoints. Raises `ValueError` if that span is
+    not strictly positive (a single-observation series, or a series
+    whose first and last dates coincide, has no well-defined
+    annualised CAGR).
+
+    Raises `ValueError` if the cumulative growth factor is not
+    strictly positive (including if it is `NaN`, e.g. from a missing
+    return) -- CAGR involves taking a real-valued root of the growth
+    factor, which is undefined for a zero or negative cumulative value,
+    and a `NaN` input must never silently propagate into a fabricated
+    numeric result.
+    """
+    if len(returns) == 0:
+        raise ValueError("realized_cagr requires at least one return observation")
+
+    growth_factor = float((1.0 + returns).prod(skipna=False))
+    if not growth_factor > 0.0:
+        raise ValueError(
+            "realized_cagr: cumulative growth factor is not strictly positive "
+            f"({growth_factor!r}) -- CAGR is undefined for a portfolio/asset "
+            "value that is NaN, zero or negative; check the input return series"
+        )
+
+    start_date = returns.index[0]
+    end_date = returns.index[-1]
+    calendar_days_elapsed = (end_date - start_date).days
+    if calendar_days_elapsed <= 0:
+        raise ValueError(
+            "realized_cagr requires at least two distinct dates spanning a "
+            f"positive calendar interval; got start={start_date!r}, "
+            f"end={end_date!r}"
+        )
+
+    years_elapsed = calendar_days_elapsed / 365.25
+    cagr_value = growth_factor ** (1.0 / years_elapsed) - 1.0
+    return RealizedCAGR(value=float(cagr_value))
+
+
+def daily_rebalanced_portfolio_returns(returns: ReturnSet, weights: Weights) -> pd.Series:
+    """Combine per-asset daily returns into a daily-rebalanced portfolio return series.
+
+    Under **daily rebalancing to fixed target weights** `w`, the
+    portfolio holds exactly `w_i` of its value in asset `i` at the
+    start of every day, with no drift carried over from the prior
+    day's price moves (drift is reset by construction every day). The
+    portfolio's return on day `t` is therefore exactly the simple
+    weighted sum `Sum_i w_i . r_i,t` -- there is no separate
+    buy-and-hold drift term to account for, unlike a portfolio that is
+    *not* rebalanced daily.
+
+    `returns.tickers` must exactly match `weights.tickers`; a mismatch
+    raises `UniverseMismatch` (via `Weights.for_universe`'s validating
+    constructor -- `domain/portfolio.py`), never a silent partial sum
+    over whichever tickers happen to be present in both.
+
+    The weighted sum is computed with `skipna=False`: if any asset's
+    return is `NaN` on a given date, that date's portfolio return is
+    `NaN`, not silently treated as if the missing asset contributed
+    zero that day. Per CLAUDE.md / TECH_SPEC.md §4 STAGE 2's standing
+    rule against silently dropping, substituting or reweighting an
+    asset, a missing observation must surface as missing, not vanish
+    into an implicitly reweighted sum over the remaining assets.
+    """
+    # Validates the universe match; raises UniverseMismatch on mismatch.
+    # The returned Weights object itself is not needed further -- the
+    # validation is the point of this call.
+    Weights.for_universe(returns.tickers, weights.as_dict())
+
+    tickers = list(returns.tickers)
+    frame = returns.as_dataframe()[tickers]
+    weight_vector = pd.Series({ticker: weights[ticker] for ticker in tickers})
+    weighted = frame.mul(weight_vector, axis=1)
+    portfolio_returns = weighted.sum(axis=1, skipna=False)
+    portfolio_returns.name = "portfolio_daily_rebalanced"
+    return portfolio_returns
