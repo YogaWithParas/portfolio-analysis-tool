@@ -63,6 +63,7 @@ from portfolio_decision_engine.domain.analytics import (
     TRADING_DAYS,
     VOL_ANN,
     ComponentRiskContribution,
+    ConcentrationMetrics,
     CovarianceIntegrityError,
     CovarianceMatrix,
     ExpectedReturns,
@@ -75,6 +76,7 @@ from portfolio_decision_engine.domain.analytics import (
     ReturnSet,
     RiskContributionReconciliationError,
     component_risk_contribution,
+    concentration_metrics,
     covariance_matrix,
     daily_rebalanced_portfolio_returns,
     daily_simple_returns,
@@ -1575,3 +1577,166 @@ def test_marginal_risk_contribution_raises_portfolio_metric_error_for_a_nan_sigm
 
     with pytest.raises(PortfolioMetricError):
         marginal_risk_contribution(weights, nan_sigma, volatility)
+
+
+# ============================================================================
+# Ticket 1.8 -- Concentration: HHI and effective N
+# ============================================================================
+#
+# AC: "Matches a hand-computed example; equal-weight N assets -> effective
+# N = N."
+#
+# 27. Hand-computed example (unequal weights): HHI/effective_N derived
+#     independently via exact `Fraction` arithmetic, matched to 1e-12 --
+#     this is the literal acceptance criterion's first clause, and reuses
+#     `_reference_weights()` (A=0.5, B=0.3, C=0.2) already established in
+#     ticket 1.6/1.7's section, giving an exact `Fraction` reference for
+#     free rather than inventing a new example.
+# 28. Equal-weight N assets -> effective N = N, exactly (not merely
+#     approximately) -- the literal acceptance criterion's second clause --
+#     demonstrated for two distinct N values (4 and 16), each a power of
+#     two so that `1/N` is exactly representable in binary floating point
+#     and the arithmetic genuinely produces an exact result, not one that
+#     merely happens to round to the right answer.
+# 29. `ConcentrationMetrics` result type: correct field values, repr,
+#     ticker-label independence (no `.convention` attribute -- concentration
+#     has no TECH_SPEC.md §2 register entry).
+# 30. Failure conditions: empty `Weights`, a NaN weight entry, and a
+#     directly-constructed zero-HHI scenario (via a single zero weight)
+#     each raise `PortfolioMetricError`.
+
+
+def test_concentration_metrics_matches_a_hand_computed_example_of_unequal_weights() -> None:
+    """AC clause 1: "Matches a hand-computed example" -- unequal weights A=0.5/B=0.3/C=0.2.
+
+    HHI = Sum_i w_i^2, derived independently via exact `Fraction`
+    arithmetic (no dependency on the implementation under test):
+
+        HHI = (1/2)^2 + (3/10)^2 + (1/5)^2 = 1/4 + 9/100 + 1/25
+            = 25/100 + 9/100 + 4/100 = 38/100 = 19/50 = 0.38
+
+        effective_N = 1/HHI = 50/19
+    """
+    w_a = Fraction(1, 2)
+    w_b = Fraction(3, 10)
+    w_c = Fraction(1, 5)
+    exact_hhi = w_a * w_a + w_b * w_b + w_c * w_c
+
+    assert exact_hhi == Fraction(19, 50)  # == 0.38, sanity-check the hand derivation
+    reference_hhi = float(exact_hhi)
+    exact_effective_n = 1 / exact_hhi
+    assert exact_effective_n == Fraction(50, 19)
+    reference_effective_n = float(exact_effective_n)
+
+    result = concentration_metrics(_reference_weights())
+
+    assert isinstance(result, ConcentrationMetrics)
+    assert result.hhi == pytest.approx(reference_hhi, abs=1e-12)
+    assert result.hhi == pytest.approx(0.38, abs=1e-12)
+    assert result.effective_n == pytest.approx(reference_effective_n, abs=1e-12)
+
+
+def test_concentration_metrics_equal_weight_n_assets_gives_effective_n_equal_to_n() -> None:
+    """AC clause 2: "equal-weight N assets -> effective N = N", checked exactly for N=4.
+
+    N=4 equal weights of 0.25 each: HHI = 4 * (1/4)^2 = 4/16 = 1/4 = 0.25;
+    effective_N = 1/0.25 = 4.0. 0.25 is a power of two (2^-2), exactly
+    representable in binary floating point, so this holds by exact
+    equality, not merely `pytest.approx`.
+    """
+    n = 4
+    tickers = [f"T{i}" for i in range(n)]
+    weights = Weights.for_universe(tickers, {ticker: 1.0 / n for ticker in tickers})
+
+    result = concentration_metrics(weights)
+
+    assert result.hhi == 0.25
+    assert result.effective_n == 4.0
+    assert result.effective_n == float(n)
+
+
+def test_concentration_metrics_equal_weight_n_assets_gives_effective_n_equal_n_second_n() -> (
+    None
+):
+    """The exact equal-weight identity holds for a second N (16), not merely N=4's coincidence.
+
+    N=16 equal weights of 0.0625 each: HHI = 16 * (1/16)^2 = 16/256 =
+    1/16 = 0.0625; effective_N = 1/0.0625 = 16.0. 0.0625 is a power of
+    two (2^-4), again exactly representable, so equality is exact.
+    """
+    n = 16
+    tickers = [f"T{i}" for i in range(n)]
+    weights = Weights.for_universe(tickers, {ticker: 1.0 / n for ticker in tickers})
+
+    result = concentration_metrics(weights)
+
+    assert result.hhi == 0.0625
+    assert result.effective_n == 16.0
+    assert result.effective_n == float(n)
+
+
+def test_concentration_metrics_single_asset_portfolio_has_hhi_one_and_effective_n_one() -> None:
+    """A single-holding portfolio is the maximally concentrated N=1 case: HHI=1, effective_N=1.
+
+    A degenerate but valid instance of the same equal-weight identity
+    (N=1): HHI = 1^2 = 1 (exact), effective_N = 1/1 = 1 (exact).
+    """
+    weights = Weights.for_universe(["SOLO"], {"SOLO": 1.0})
+
+    result = concentration_metrics(weights)
+
+    assert result.hhi == 1.0
+    assert result.effective_n == 1.0
+
+
+# --- 29. Result type: field values, repr, no positional/convention leakage --
+
+
+def test_concentration_metrics_repr_names_the_hhi_and_effective_n_values() -> None:
+    """`repr(ConcentrationMetrics(...))` surfaces both computed values, aiding debugging."""
+    result = ConcentrationMetrics(hhi=0.38, effective_n=50 / 19)
+
+    text = repr(result)
+
+    assert "ConcentrationMetrics" in text
+    assert "hhi=0.38" in text
+    assert "effective_n=" in text
+
+
+def test_concentration_metrics_has_no_convention_attribute() -> None:
+    """`ConcentrationMetrics` carries no `.convention` -- no TECH_SPEC.md §2 register entry exists.
+
+    Mirrors `MarginalRiskContribution`/`ComponentRiskContribution` (ticket
+    1.7), which likewise have no `.convention` for the same documented
+    reason -- see this module's ticket 1.8 section docstring.
+    """
+    result = concentration_metrics(_reference_weights())
+
+    assert not hasattr(result, "convention")
+
+
+# --- 30. Failure conditions --------------------------------------------------
+
+
+def test_concentration_metrics_raises_portfolio_metric_error_for_an_empty_weights() -> None:
+    """A `Weights` with no tickers has an undefined HHI/effective N (empty sum, then 1/0)."""
+    empty_weights = Weights({})
+
+    with pytest.raises(PortfolioMetricError):
+        concentration_metrics(empty_weights)
+
+
+def test_concentration_metrics_raises_portfolio_metric_error_for_a_nan_weight_entry() -> None:
+    """A NaN weight entry must raise, not silently propagate into a NaN HHI/effective N."""
+    nan_weights = Weights({"A": 0.5, "B": float("nan")})
+
+    with pytest.raises(PortfolioMetricError):
+        concentration_metrics(nan_weights)
+
+
+def test_concentration_metrics_raises_portfolio_metric_error_for_all_zero_weights() -> None:
+    """All-zero weights give HHI=0, for which effective N (1/HHI) is undefined."""
+    zero_weights = Weights({"A": 0.0, "B": 0.0})
+
+    with pytest.raises(PortfolioMetricError):
+        concentration_metrics(zero_weights)

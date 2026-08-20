@@ -1116,3 +1116,135 @@ def component_risk_contribution(
         )
 
     return ComponentRiskContribution(component_values)
+
+
+# ============================================================================
+# --- BUILD_BACKLOG.md ticket 1.8 -- Concentration: HHI and effective N -----
+# ============================================================================
+#
+# TECH_SPEC.md §4 STAGE 4 ANALYZE PROCESS: "... HHI and effective N; ...".
+# This section implements exactly that slice of STAGE 4's logic. STAGE 4's
+# OUTPUT is `PortfolioAnalytics` (metrics, per-holding risk contribution,
+# concentration) -- this module has already built the metrics (ticket 1.6)
+# and per-holding risk contribution (ticket 1.7) pieces; this ticket adds
+# the concentration piece.
+#
+# The math (standard portfolio concentration measures, restated from the
+# ticket brief, not taken on faith): Herfindahl-Hirschman Index
+# `HHI = Sum_i w_i^2` (sum of squared weights). Effective N -- the number
+# of equally-weighted assets that would produce the same concentration --
+# is `1 / HHI`. For N assets each weighted exactly `1/N`:
+# `HHI = N * (1/N)^2 = 1/N`, so `effective_N = 1/HHI = N` -- exactly the
+# acceptance criterion's second clause ("equal-weight N assets ->
+# effective N = N"), holding *exactly* (not merely approximately) for a
+# clean equal-weight input, since `1/N` divided by itself involves no
+# irrational operation.
+#
+# `ConcentrationMetrics` bundles `hhi` and `effective_n` in one
+# `@dataclass(frozen=True)` result type, mirroring `PortfolioExpectedReturn`
+# / `PortfolioVolatility` (ticket 1.6): both values are portfolio-level
+# scalars computed together, from the same single input (`weights`) via one
+# pass over the same weight vector, by one function -- unlike
+# `MarginalRiskContribution`/`ComponentRiskContribution` (ticket 1.7), which
+# are genuinely separate, ticker-labelled, per-holding vectors computed by
+# two different functions. Neither `hhi` nor `effective_n` carries a
+# `.convention` class attribute: like `MarginalRiskContribution`/
+# `ComponentRiskContribution` before them, concentration has no entry of
+# its own in `conventions.py`'s TECH_SPEC.md §2 register -- inventing one
+# here would restate a definition the register does not actually contain.
+#
+# Input scope, decided here: unlike `portfolio_expected_return`/
+# `portfolio_volatility`/`marginal_risk_contribution` (tickets 1.6-1.7),
+# `concentration_metrics` takes only `weights` -- there is no second
+# ticker-labelled structure (`mu`, `sigma`, an already-computed metric) to
+# align against, so there is no `Weights.for_universe(...)` label-alignment
+# call to make here; the function has nothing to validate a label match
+# against other than `weights` itself. `Weights` does not enforce that its
+# values sum to 1 (`domain/portfolio.py`), and this function deliberately
+# does not add such a check: `portfolio_expected_return`/
+# `portfolio_volatility` (ticket 1.6) already compute their own
+# portfolio-level scalars from an arbitrary `Weights` without asserting it
+# sums to 1, and HHI = Sum_i w_i^2 is a well-defined real number for *any*
+# finite set of weights, summing to 1 or not (it merely stops corresponding
+# to the "effective number of equally-weighted assets" interpretation when
+# weights are not a partition of 1) -- consistent with this module's
+# established precedent rather than a new, ticket-local rule.
+#
+# `PortfolioMetricError` (ticket 1.6) is reused for STAGE 4's "any metric
+# non-finite" failure condition, applied here to a genuinely-possible
+# failure mode: a `weights` with zero tickers has `HHI = 0`, for which
+# `effective_n = 1/HHI` is undefined (division by zero) -- this is not
+# "should never happen for well-formed input" (unlike
+# `CovarianceIntegrityError`'s Ledoit-Wolf guarantee, ticket 1.5) but a
+# real, reachable edge case for an empty `Weights`, so it is guarded
+# explicitly rather than left to raise `ZeroDivisionError`/produce `inf`
+# uncontrolled.
+
+
+@dataclass(frozen=True)
+class ConcentrationMetrics:
+    """Portfolio concentration: HHI (`Sum_i w_i^2`) and effective N (`1/HHI`).
+
+    `.hhi` is the Herfindahl-Hirschman Index of the portfolio's weights;
+    `.effective_n` is the number of equally-weighted assets that would
+    produce the same HHI. Both are plain portfolio-level scalars, bundled
+    together (mirroring `PortfolioExpectedReturn`/`PortfolioVolatility`,
+    ticket 1.6) since both are computed from the same weight vector by
+    the same function -- see this module's ticket 1.8 section docstring
+    for why this differs from `MarginalRiskContribution`/
+    `ComponentRiskContribution`'s (ticket 1.7) separate-type treatment.
+    Carries no `.convention` attribute -- concentration has no entry in
+    `conventions.py`'s TECH_SPEC.md §2 register (see this module's ticket
+    1.8 section docstring).
+    """
+
+    hhi: float
+    effective_n: float
+
+    def __repr__(self) -> str:
+        return f"ConcentrationMetrics(hhi={self.hhi!r}, effective_n={self.effective_n!r})"
+
+
+def concentration_metrics(weights: Weights) -> ConcentrationMetrics:
+    """HHI = Sum_i w_i^2 and effective N = 1/HHI, from `weights` alone.
+
+    No ticker-label alignment against a second structure is performed --
+    see this module's ticket 1.8 section docstring for why `weights` is
+    the only input this function needs, and why it does not assert
+    `weights` sums to 1.
+
+    Raises `PortfolioMetricError` if `weights` has no tickers (HHI would
+    be exactly 0, making effective N -- `1/HHI` -- undefined), or if the
+    computed HHI is non-finite (e.g. a NaN weight entry), or if the
+    computed HHI is otherwise zero/non-finite such that `1/HHI` cannot be
+    formed -- TECH_SPEC.md §4 STAGE 4's "any metric non-finite" failure
+    condition.
+    """
+    if len(weights) == 0:
+        raise PortfolioMetricError(
+            "concentration_metrics requires at least one ticker -- HHI is "
+            "undefined (empty sum) for a Weights with no tickers"
+        )
+
+    hhi = float(sum(value * value for value in weights.values()))
+
+    if not np.isfinite(hhi):
+        raise PortfolioMetricError(
+            f"HHI is non-finite ({hhi!r}) -- check weights for NaN/inf entries"
+        )
+
+    if hhi <= 0.0:
+        raise PortfolioMetricError(
+            f"HHI is zero or negative ({hhi!r}) -- effective N (1/HHI) is "
+            "undefined for a non-positive HHI"
+        )
+
+    effective_n = 1.0 / hhi
+
+    if not np.isfinite(effective_n):
+        raise PortfolioMetricError(
+            f"effective N is non-finite ({effective_n!r}) -- check the "
+            f"computed HHI ({hhi!r})"
+        )
+
+    return ConcentrationMetrics(hhi=hhi, effective_n=effective_n)
