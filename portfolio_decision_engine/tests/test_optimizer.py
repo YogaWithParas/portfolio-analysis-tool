@@ -1,0 +1,529 @@
+"""Tests for BUILD_BACKLOG.md ticket 3.4 — domain/optimizer.py.
+
+Acceptance criterion: "Small analytic case agrees with a closed-form
+minimum-variance solution."
+
+This module tests:
+
+1. The literal acceptance criterion: a hand-derived (via exact
+   `fractions.Fraction` arithmetic) closed-form global-minimum-variance
+   portfolio for a small 2-asset covariance matrix whose unconstrained
+   solution is already long-only, matched to a tight numerical tolerance.
+2. `MAX_SHARPE`: a hand-reasoned two-asset case (one asset's excess return
+   is exactly zero) where the tangency portfolio formula predicts full
+   concentration into the other asset.
+3. Both objectives: returned weights sum to 1.0 within tolerance and are
+   all >= 0.0 (long-only respected).
+4. Non-convergence handling: `OptimizerNonConvergenceError` is genuinely
+   reachable by forcing `scipy.optimize.minimize` to report failure.
+5. The optimizer's objective functions genuinely call
+   `domain/analytics.py`'s `portfolio_volatility`/`sharpe_ratio` rather
+   than an independent reimplementation — proven by comparing the
+   objective functions' own return values against those same functions
+   called independently in the test, for an arbitrary (non-optimal)
+   candidate weight vector.
+6. Deterministic starting point: two calls with identical inputs produce
+   identical results.
+7. The degenerate mid-solve penalty path (`PortfolioMetricError` caught
+   inside the objective functions) is genuinely reachable, not merely
+   asserted to exist.
+"""
+
+from __future__ import annotations
+
+from fractions import Fraction
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from portfolio_decision_engine.domain import optimizer
+from portfolio_decision_engine.domain.analytics import (
+    CovarianceMatrix,
+    ExpectedReturns,
+    PortfolioMetricError,
+    portfolio_expected_return,
+    portfolio_volatility,
+    sharpe_ratio,
+)
+from portfolio_decision_engine.domain.optimizer import (
+    Objective,
+    OptimizerNonConvergenceError,
+    optimize_portfolio,
+)
+from portfolio_decision_engine.domain.portfolio import UniverseMismatch, Weights
+
+
+def _covariance_matrix_from_frame(frame: pd.DataFrame) -> CovarianceMatrix:
+    """Directly construct a `CovarianceMatrix` from an already-built symmetric frame.
+
+    Bypasses `covariance_matrix()`'s Ledoit-Wolf estimation entirely —
+    this test module needs an exact, hand-controlled Sigma, not an
+    estimate from a synthetic return sample. `CovarianceMatrix.__init__`
+    accepts its diagnostic fields directly (ticket 1.5, unmodified); they
+    are computed here via `numpy.linalg` for genuineness, though this
+    test module's assertions never inspect them.
+    """
+    values = frame.to_numpy(dtype=float)
+    eigenvalues = np.linalg.eigvalsh(values)
+    return CovarianceMatrix(
+        frame,
+        shrinkage_intensity=0.0,
+        condition_number=float(np.linalg.cond(values)),
+        smallest_eigenvalue=float(eigenvalues.min()),
+        is_symmetric=True,
+        is_psd=bool(eigenvalues.min() >= 0.0),
+    )
+
+
+# --- 1. The literal acceptance criterion: closed-form minimum-variance ----
+
+
+def test_min_volatility_matches_closed_form_minimum_variance_portfolio() -> None:
+    """AC (ticket 3.4): "Small analytic case agrees with a closed-form minimum-variance solution."
+
+    Sigma = [[0.04, 0.01],
+             [0.01, 0.02]]   (tickers A, B)
+
+    This is a genuine (positive-definite) covariance matrix: det =
+    0.04*0.02 - 0.01^2 = 0.0007 > 0, both diagonal entries positive.
+
+    The closed-form **unconstrained** global-minimum-variance portfolio
+    (TECH_SPEC's own standard formula, ignoring long-only since it is not
+    binding here — see below):
+
+        w* = (Sigma^-1 . 1) / (1^T . Sigma^-1 . 1)
+
+    Hand-derived below via exact `Fraction` arithmetic (a calculation path
+    entirely independent of the SLSQP implementation under test), using
+    the standard 2x2 inverse formula for `[[a, b], [b, d]]`:
+
+        [[a, b], [b, d]]^-1 = (1/det) * [[d, -b], [-b, a]],  det = a*d - b^2
+
+        a = 1/25, b = 1/100, d = 1/50   (== 0.04, 0.01, 0.02)
+        det = a*d - b^2 = 1/1250 - 1/10000 = 8/10000 - 1/10000 = 7/10000
+
+        Sigma^-1 . [1, 1]^T = [(d - b)/det, (a - b)/det]
+                            = [(1/100)/(7/10000), (3/100)/(7/10000)]
+                            = [100/7, 300/7]
+
+        sum = 400/7
+
+        w* = [ (100/7)/(400/7), (300/7)/(400/7) ] = [100/400, 300/400]
+           = [1/4, 3/4] = [0.25, 0.75]
+
+    Both components of w* are already >= 0 -- the long-only constraint is
+    not binding at this unconstrained optimum -- so the SLSQP-constrained
+    `MIN_VOLATILITY` solution must converge to this same point.
+    """
+    a, b, d = Fraction(1, 25), Fraction(1, 100), Fraction(1, 50)
+    det = a * d - b * b
+    assert det == Fraction(7, 10000)  # sanity-check the hand derivation itself
+
+    sigma_inv_ones = [(d - b) / det, (a - b) / det]
+    total = sigma_inv_ones[0] + sigma_inv_ones[1]
+    w_star = [sigma_inv_ones[0] / total, sigma_inv_ones[1] / total]
+
+    assert w_star == [Fraction(1, 4), Fraction(3, 4)]  # == [0.25, 0.75]
+
+    tickers = ("A", "B")
+    frame = pd.DataFrame(
+        {"A": [float(a), float(b)], "B": [float(b), float(d)]},
+        index=list(tickers),
+    )
+    sigma = _covariance_matrix_from_frame(frame)
+    # MIN_VOLATILITY does not depend on mu -- any finite, non-degenerate
+    # mu is fine here.
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+
+    result = optimize_portfolio(
+        mu=mu,
+        sigma=sigma,
+        objective=Objective.MIN_VOLATILITY,
+        risk_free_rate=0.0,
+        universe=tickers,
+    )
+
+    assert result.diagnostics.converged is True
+    assert result.weights["A"] == pytest.approx(float(w_star[0]), abs=1e-4)
+    assert result.weights["B"] == pytest.approx(float(w_star[1]), abs=1e-4)
+
+
+# --- 2. MAX_SHARPE: a hand-reasoned two-asset concentration case ----------
+
+
+def test_max_sharpe_concentrates_fully_into_the_only_positive_excess_return_asset() -> None:
+    """A two-asset, zero-correlation, equal-variance case with a known tangency solution.
+
+    Asset A: mu=0.10, Asset B: mu=0.02 == risk_free_rate -- asset B's
+    excess return (mu_B - rf) is exactly zero. Both assets have equal
+    variance (0.15^2 = 0.0225) and zero covariance (a diagonal Sigma).
+
+    For a diagonal Sigma, the (unconstrained) tangency-portfolio formula
+    is `w ~ Sigma^-1 . (mu - rf.1)`, i.e. componentwise
+    `w_i ~ (mu_i - rf) / sigma_i^2`. With `(mu_B - rf) == 0`, this gives
+    `w ~ [(mu_A - rf)/sigma_A^2, 0]`, which normalizes (dividing by its
+    own sum) to exactly `[1.0, 0.0]` regardless of the (positive)
+    numerator for A -- full concentration into A, none into B. This
+    normalized tangency point is already long-only (0.0 is the boundary
+    of the long-only region, not a violation), so the long-only
+    constraint is not binding and the SLSQP-constrained MAX_SHARPE
+    solution should converge to the same point.
+    """
+    tickers = ("A", "B")
+    variance = 0.15 * 0.15
+    frame = pd.DataFrame(
+        {"A": [variance, 0.0], "B": [0.0, variance]},
+        index=list(tickers),
+    )
+    sigma = _covariance_matrix_from_frame(frame)
+    risk_free_rate = 0.02
+    mu = ExpectedReturns({"A": 0.10, "B": risk_free_rate})  # B's excess return == 0
+
+    result = optimize_portfolio(
+        mu=mu,
+        sigma=sigma,
+        objective=Objective.MAX_SHARPE,
+        risk_free_rate=risk_free_rate,
+        universe=tickers,
+    )
+
+    assert result.diagnostics.converged is True
+    assert result.weights["A"] == pytest.approx(1.0, abs=1e-3)
+    assert result.weights["B"] == pytest.approx(0.0, abs=1e-3)
+
+
+# --- 3. Both objectives: sum to 1, long-only -------------------------------
+
+
+@pytest.mark.parametrize("objective", [Objective.MIN_VOLATILITY, Objective.MAX_SHARPE])
+def test_solution_weights_sum_to_one_and_are_all_non_negative(objective: Objective) -> None:
+    """Both objectives: `sum(weights) == 1.0` within tolerance and every weight `>= 0.0`."""
+    tickers = ("A", "B", "C")
+    frame = pd.DataFrame(
+        {
+            "A": [0.05, 0.01, 0.00],
+            "B": [0.01, 0.03, 0.005],
+            "C": [0.00, 0.005, 0.02],
+        },
+        index=list(tickers),
+    )
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.12, "B": 0.07, "C": 0.04})
+
+    result = optimize_portfolio(
+        mu=mu,
+        sigma=sigma,
+        objective=objective,
+        risk_free_rate=0.01,
+        universe=tickers,
+    )
+
+    total_weight = sum(result.weights.values())
+    assert total_weight == pytest.approx(1.0, abs=1e-6)
+    for ticker in tickers:
+        assert result.weights[ticker] >= 0.0
+
+
+# --- 4. Non-convergence handling is genuinely reachable --------------------
+
+
+class _FakeFailedResult:
+    """A minimal stand-in for `scipy.optimize.OptimizeResult` with `success=False`."""
+
+    def __init__(self) -> None:
+        self.success = False
+        self.message = "fabricated non-convergence for test purposes"
+        self.status = 9
+        self.nit = 3
+        self.x = np.array([0.5, 0.5])
+        self.fun = 123.456
+
+
+def test_optimizer_raises_non_convergence_error_when_solver_reports_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`OptimizerNonConvergenceError` is raised when `scipy.optimize.minimize` reports failure.
+
+    Monkeypatches `optimizer.minimize` itself (not the optimizer's own
+    logic) so the non-convergence branch is exercised via a real call to
+    `optimize_portfolio`, proving the path is reachable and wired up
+    correctly -- not merely asserted to exist by inspecting source.
+    """
+
+    def _fake_minimize(*args: Any, **kwargs: Any) -> _FakeFailedResult:
+        return _FakeFailedResult()
+
+    monkeypatch.setattr(optimizer, "minimize", _fake_minimize)
+
+    tickers = ("A", "B")
+    frame = pd.DataFrame({"A": [0.04, 0.0], "B": [0.0, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+
+    with pytest.raises(OptimizerNonConvergenceError, match="fabricated non-convergence"):
+        optimize_portfolio(
+            mu=mu,
+            sigma=sigma,
+            objective=Objective.MIN_VOLATILITY,
+            risk_free_rate=0.0,
+            universe=tickers,
+        )
+
+
+class _FakeSuccessNonFiniteWeightResult:
+    """`success=True` but `.x` contains a non-finite entry."""
+
+    def __init__(self) -> None:
+        self.success = True
+        self.message = "converged (fabricated)"
+        self.status = 0
+        self.nit = 5
+        self.x = np.array([float("nan"), 0.5])
+        self.fun = 0.1
+
+
+def test_optimizer_raises_non_convergence_error_when_success_but_weight_is_non_finite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `.success=True` result carrying a non-finite weight is still a solver failure."""
+
+    def _fake_minimize(*args: Any, **kwargs: Any) -> _FakeSuccessNonFiniteWeightResult:
+        return _FakeSuccessNonFiniteWeightResult()
+
+    monkeypatch.setattr(optimizer, "minimize", _fake_minimize)
+
+    tickers = ("A", "B")
+    frame = pd.DataFrame({"A": [0.04, 0.0], "B": [0.0, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+
+    with pytest.raises(OptimizerNonConvergenceError, match="non-finite"):
+        optimize_portfolio(
+            mu=mu,
+            sigma=sigma,
+            objective=Objective.MIN_VOLATILITY,
+            risk_free_rate=0.0,
+            universe=tickers,
+        )
+
+
+class _FakeSuccessBadSumResult:
+    """`success=True` but `.x` sums far from 1.0 (beyond the tolerated correction)."""
+
+    def __init__(self) -> None:
+        self.success = True
+        self.message = "converged (fabricated)"
+        self.status = 0
+        self.nit = 5
+        self.x = np.array([0.5, 0.2])  # sums to 0.7 -- not within 1e-6 of 1.0
+        self.fun = 0.1
+
+
+def test_optimizer_raises_non_convergence_error_when_success_but_sum_deviates_too_far(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `.success=True` result whose weights sum far from 1.0 is a genuine solver problem."""
+
+    def _fake_minimize(*args: Any, **kwargs: Any) -> _FakeSuccessBadSumResult:
+        return _FakeSuccessBadSumResult()
+
+    monkeypatch.setattr(optimizer, "minimize", _fake_minimize)
+
+    tickers = ("A", "B")
+    frame = pd.DataFrame({"A": [0.04, 0.0], "B": [0.0, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+
+    with pytest.raises(OptimizerNonConvergenceError, match="equality constraint"):
+        optimize_portfolio(
+            mu=mu,
+            sigma=sigma,
+            objective=Objective.MIN_VOLATILITY,
+            risk_free_rate=0.0,
+            universe=tickers,
+        )
+
+
+# --- 5. The objective functions genuinely call domain/analytics.py --------
+
+
+def test_min_volatility_objective_matches_portfolio_volatility_called_independently() -> None:
+    """`_min_volatility_objective` returns exactly `portfolio_volatility(...).value`.
+
+    Computed for an arbitrary (non-optimal) candidate weight vector via
+    two independent paths: (a) the optimizer's own private objective
+    function, and (b) `portfolio_volatility` called directly in this test
+    with a `Weights` built the same way `optimize_portfolio` builds one
+    internally. If the optimizer's objective ever diverged into an
+    independent reimplementation of `w^T . Sigma . w`, this test would
+    fail the moment that reimplementation produced a different number
+    than `portfolio_volatility` itself.
+    """
+    tickers = ("A", "B", "C")
+    frame = pd.DataFrame(
+        {
+            "A": [0.05, 0.01, 0.00],
+            "B": [0.01, 0.03, 0.005],
+            "C": [0.00, 0.005, 0.02],
+        },
+        index=list(tickers),
+    )
+    sigma = _covariance_matrix_from_frame(frame)
+
+    raw_weights = np.array([0.5, 0.3, 0.2])
+    expected = portfolio_volatility(
+        Weights.for_universe(tickers, dict(zip(tickers, raw_weights, strict=True))), sigma
+    ).value
+
+    actual = optimizer._min_volatility_objective(raw_weights, tickers, sigma)
+
+    assert actual == expected
+
+
+def test_negative_sharpe_objective_matches_sharpe_ratio_called_independently() -> None:
+    """`_negative_sharpe_objective` returns exactly `-sharpe_ratio(...).value`.
+
+    Same independent-comparison discipline as the volatility test above,
+    covering both `portfolio_expected_return` and `sharpe_ratio`.
+    """
+    tickers = ("A", "B", "C")
+    frame = pd.DataFrame(
+        {
+            "A": [0.05, 0.01, 0.00],
+            "B": [0.01, 0.03, 0.005],
+            "C": [0.00, 0.005, 0.02],
+        },
+        index=list(tickers),
+    )
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.12, "B": 0.07, "C": 0.04})
+    risk_free_rate = 0.015
+
+    raw_weights = np.array([0.5, 0.3, 0.2])
+    weights = Weights.for_universe(tickers, dict(zip(tickers, raw_weights, strict=True)))
+    expected_return = portfolio_expected_return(weights, mu)
+    volatility = portfolio_volatility(weights, sigma)
+    expected = -sharpe_ratio(expected_return, volatility, risk_free_rate).value
+
+    actual = optimizer._negative_sharpe_objective(raw_weights, tickers, mu, sigma, risk_free_rate)
+
+    assert actual == expected
+
+
+# --- 6. Deterministic starting point: no hidden randomness -----------------
+
+
+def test_two_calls_with_identical_inputs_produce_identical_results() -> None:
+    """Two `optimize_portfolio` calls with identical inputs return identical weights/diagnostics.
+
+    Proves the starting point (equal weighting, derived from `n`) carries
+    no hidden randomness or wall-clock seeding -- TECH_SPEC.md §6.4.
+    """
+    tickers = ("A", "B", "C")
+    frame = pd.DataFrame(
+        {
+            "A": [0.05, 0.01, 0.00],
+            "B": [0.01, 0.03, 0.005],
+            "C": [0.00, 0.005, 0.02],
+        },
+        index=list(tickers),
+    )
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.12, "B": 0.07, "C": 0.04})
+
+    result_1 = optimize_portfolio(
+        mu=mu, sigma=sigma, objective=Objective.MAX_SHARPE, risk_free_rate=0.01, universe=tickers
+    )
+    result_2 = optimize_portfolio(
+        mu=mu, sigma=sigma, objective=Objective.MAX_SHARPE, risk_free_rate=0.01, universe=tickers
+    )
+
+    for ticker in tickers:
+        assert result_1.weights[ticker] == result_2.weights[ticker]
+    assert result_1.diagnostics == result_2.diagnostics
+
+
+# --- 7. The degenerate mid-solve penalty path is genuinely reachable ------
+
+
+def test_min_volatility_objective_returns_penalty_for_an_all_zero_candidate() -> None:
+    """An all-zero weight vector makes `portfolio_volatility` raise `PortfolioMetricError`.
+
+    Directly proves the degenerate-candidate guard inside
+    `_min_volatility_objective` is genuinely reachable and correctly
+    returns `_DEGENERATE_OBJECTIVE_PENALTY` rather than letting the
+    exception propagate and crash the solve -- not merely asserted to
+    exist by inspecting source.
+    """
+    tickers = ("A", "B")
+    frame = pd.DataFrame({"A": [0.04, 0.0], "B": [0.0, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+
+    all_zero = np.array([0.0, 0.0])
+
+    # Sanity-check the premise: portfolio_volatility itself raises
+    # PortfolioMetricError for an all-zero weight vector (zero variance).
+    with pytest.raises(PortfolioMetricError):
+        portfolio_volatility(
+            Weights.for_universe(tickers, dict(zip(tickers, all_zero, strict=True))), sigma
+        )
+
+    result = optimizer._min_volatility_objective(all_zero, tickers, sigma)
+
+    assert result == optimizer._DEGENERATE_OBJECTIVE_PENALTY
+
+
+def test_negative_sharpe_objective_returns_penalty_for_an_all_zero_candidate() -> None:
+    """The same degenerate-candidate guard inside `_negative_sharpe_objective` is reachable."""
+    tickers = ("A", "B")
+    frame = pd.DataFrame({"A": [0.04, 0.0], "B": [0.0, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+
+    all_zero = np.array([0.0, 0.0])
+    result = optimizer._negative_sharpe_objective(all_zero, tickers, mu, sigma, 0.0)
+
+    assert result == optimizer._DEGENERATE_OBJECTIVE_PENALTY
+
+
+# --- 8. Universe/label validation ------------------------------------------
+
+
+def test_optimize_portfolio_raises_universe_mismatch_when_universe_disagrees_with_mu() -> None:
+    """A `universe` not matching `mu.tickers` exactly raises `UniverseMismatch`."""
+    tickers = ("A", "B")
+    frame = pd.DataFrame({"A": [0.04, 0.0], "B": [0.0, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+
+    with pytest.raises(UniverseMismatch):
+        optimize_portfolio(
+            mu=mu,
+            sigma=sigma,
+            objective=Objective.MIN_VOLATILITY,
+            risk_free_rate=0.0,
+            universe=("A", "C"),
+        )
+
+
+def test_optimize_portfolio_raises_universe_mismatch_when_universe_disagrees_with_sigma() -> None:
+    """A `universe`/`mu` pair not matching `sigma.tickers` exactly raises `UniverseMismatch`.
+
+    `mu` and `universe` agree with each other (both `("A", "C")`), but
+    `sigma` was built over `("A", "B")` -- exercising the second,
+    independent `sigma.tickers` check inside `optimize_portfolio`.
+    """
+    frame = pd.DataFrame({"A": [0.04, 0.0], "B": [0.0, 0.02]}, index=["A", "B"])
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "C": 0.05})
+
+    with pytest.raises(UniverseMismatch):
+        optimize_portfolio(
+            mu=mu,
+            sigma=sigma,
+            objective=Objective.MIN_VOLATILITY,
+            risk_free_rate=0.0,
+            universe=("A", "C"),
+        )
