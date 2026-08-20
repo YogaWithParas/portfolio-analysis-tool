@@ -45,6 +45,8 @@ pinned as a regression." Sections 6-9 below test `realized_cagr()` and
 
 from __future__ import annotations
 
+import inspect
+import math
 from fractions import Fraction
 
 import numpy as np
@@ -57,17 +59,26 @@ from portfolio_decision_engine.domain.analytics import (
     COV_LW_ANN,
     RET_ARITH_ANN,
     RET_CAGR_REALIZED,
+    SHARPE,
     TRADING_DAYS,
+    VOL_ANN,
     CovarianceIntegrityError,
     CovarianceMatrix,
     ExpectedReturns,
+    PortfolioExpectedReturn,
+    PortfolioMetricError,
+    PortfolioSharpeRatio,
+    PortfolioVolatility,
     RealizedCAGR,
     ReturnSet,
     covariance_matrix,
     daily_rebalanced_portfolio_returns,
     daily_simple_returns,
     expected_returns,
+    portfolio_expected_return,
+    portfolio_volatility,
     realized_cagr,
+    sharpe_ratio,
 )
 from portfolio_decision_engine.domain.portfolio import UniverseMismatch, Weights
 
@@ -956,3 +967,341 @@ def test_covariance_matrix_repr_names_the_type_tickers_and_diagnostics() -> None
     assert "shrinkage_intensity" in text
     assert "is_symmetric=True" in text
     assert "is_psd=True" in text
+
+
+# ============================================================================
+# Ticket 1.6 -- portfolio expected return, volatility, Sharpe (VOL_ANN, SHARPE)
+# ============================================================================
+#
+# AC: "All three match hand-computed references; Sharpe numerator and
+# denominator share a basis."
+#
+# `ExpectedReturns` and `CovarianceMatrix` are built directly from their
+# constructors below (rather than via `expected_returns()`/
+# `covariance_matrix()`) for a fully controlled, exactly hand-computable
+# 3-ticker example -- Ledoit-Wolf shrinkage (ticket 1.5) is not an
+# exactly-reproducible-by-hand quantity, so a directly-constructed Sigma is
+# the clearer choice for an exact reference here.
+#
+# Weights: A=0.5, B=0.3, C=0.2. mu: A=0.10, B=0.20, C=0.05. Sigma (symmetric,
+# genuinely PSD -- diag[0.04, 0.09, 0.0225], cross terms Sigma_AB=0.01,
+# Sigma_BC=0.02, Sigma_AC=0.00):
+#
+#     Sigma = [[0.04, 0.01, 0.00],
+#              [0.01, 0.09, 0.02],
+#              [0.00, 0.02, 0.0225]]
+#
+# Hand-computed (exact `Fraction` arithmetic) references:
+#
+#     w^T . mu = 0.5*0.10 + 0.3*0.20 + 0.2*0.05 = 0.05 + 0.06 + 0.01 = 0.12
+#
+#     Sigma . w:
+#       row A = 0.04*0.5 + 0.01*0.3 + 0.00*0.2 = 0.023
+#       row B = 0.01*0.5 + 0.09*0.3 + 0.02*0.2 = 0.036
+#       row C = 0.00*0.5 + 0.02*0.3 + 0.0225*0.2 = 0.0105
+#     w^T . Sigma . w = 0.5*0.023 + 0.3*0.036 + 0.2*0.0105
+#                     = 0.0115 + 0.0108 + 0.0021 = 0.0244
+#     volatility = sqrt(0.0244)
+#
+#     Sharpe (rf=0.02) = (0.12 - 0.02) / sqrt(0.0244) = 0.10 / sqrt(0.0244)
+
+_PORTFOLIO_METRIC_TICKERS = ("A", "B", "C")
+
+
+def _reference_weights() -> Weights:
+    return Weights.for_universe(
+        _PORTFOLIO_METRIC_TICKERS, {"A": 0.5, "B": 0.3, "C": 0.2}
+    )
+
+
+def _reference_mu() -> ExpectedReturns:
+    return ExpectedReturns({"A": 0.10, "B": 0.20, "C": 0.05})
+
+
+def _reference_sigma() -> CovarianceMatrix:
+    frame = pd.DataFrame(
+        [
+            [0.04, 0.01, 0.00],
+            [0.01, 0.09, 0.02],
+            [0.00, 0.02, 0.0225],
+        ],
+        index=list(_PORTFOLIO_METRIC_TICKERS),
+        columns=list(_PORTFOLIO_METRIC_TICKERS),
+    )
+    return CovarianceMatrix(
+        frame,
+        shrinkage_intensity=0.0,
+        condition_number=1.0,
+        smallest_eigenvalue=0.01,
+        is_symmetric=True,
+        is_psd=True,
+    )
+
+
+def _exact_reference_wt_mu() -> Fraction:
+    w = {"A": Fraction(1, 2), "B": Fraction(3, 10), "C": Fraction(1, 5)}
+    mu = {"A": Fraction(1, 10), "B": Fraction(1, 5), "C": Fraction(1, 20)}
+    return sum((w[t] * mu[t] for t in _PORTFOLIO_METRIC_TICKERS), start=Fraction(0))
+
+
+def _exact_reference_wt_sigma_w() -> Fraction:
+    w = {"A": Fraction(1, 2), "B": Fraction(3, 10), "C": Fraction(1, 5)}
+    sigma = {
+        ("A", "A"): Fraction(1, 25),
+        ("A", "B"): Fraction(1, 100),
+        ("A", "C"): Fraction(0),
+        ("B", "A"): Fraction(1, 100),
+        ("B", "B"): Fraction(9, 100),
+        ("B", "C"): Fraction(1, 50),
+        ("C", "A"): Fraction(0),
+        ("C", "B"): Fraction(1, 50),
+        ("C", "C"): Fraction(9, 400),
+    }
+    total = Fraction(0)
+    for ti in _PORTFOLIO_METRIC_TICKERS:
+        for tj in _PORTFOLIO_METRIC_TICKERS:
+            total += w[ti] * sigma[ti, tj] * w[tj]
+    return total
+
+
+# --- 17. Hand-computed references (AC: "All three match hand-computed references") --
+
+
+def test_portfolio_expected_return_matches_a_hand_computed_reference() -> None:
+    """w^T . mu, derived independently via exact `Fraction` arithmetic, matches to 1e-12."""
+    exact_wt_mu = _exact_reference_wt_mu()
+    assert exact_wt_mu == Fraction(3, 25)  # == 0.12, sanity-check the hand derivation
+    reference_value = float(exact_wt_mu)
+
+    result = portfolio_expected_return(_reference_weights(), _reference_mu())
+
+    assert isinstance(result, PortfolioExpectedReturn)
+    assert result.value == pytest.approx(reference_value, abs=1e-12)
+    assert result.value == pytest.approx(0.12, abs=1e-12)
+
+
+def test_portfolio_volatility_matches_a_hand_computed_reference() -> None:
+    """sqrt(w^T . Sigma . w), derived independently via exact `Fraction` arithmetic, matches."""
+    exact_variance = _exact_reference_wt_sigma_w()
+    assert exact_variance == Fraction(61, 2500)  # == 0.0244, sanity-check the derivation
+    reference_volatility = math.sqrt(float(exact_variance))
+
+    result = portfolio_volatility(_reference_weights(), _reference_sigma())
+
+    assert isinstance(result, PortfolioVolatility)
+    assert result.value == pytest.approx(reference_volatility, abs=1e-12)
+    assert result.value == pytest.approx(math.sqrt(0.0244), abs=1e-12)
+
+
+def test_sharpe_ratio_matches_a_hand_computed_reference() -> None:
+    """(w^T.mu - rf) / sqrt(w^T.Sigma.w), independently combined in the test, matches."""
+    risk_free_rate = 0.02
+    reference_numerator = float(_exact_reference_wt_mu()) - risk_free_rate
+    reference_denominator = math.sqrt(float(_exact_reference_wt_sigma_w()))
+    reference_sharpe = reference_numerator / reference_denominator
+
+    expected_return = portfolio_expected_return(_reference_weights(), _reference_mu())
+    volatility = portfolio_volatility(_reference_weights(), _reference_sigma())
+    result = sharpe_ratio(expected_return, volatility, risk_free_rate)
+
+    assert isinstance(result, PortfolioSharpeRatio)
+    assert result.value == pytest.approx(reference_sharpe, abs=1e-12)
+    assert result.risk_free_rate == risk_free_rate
+
+
+# --- 18. Ticker-label mismatch raises UniverseMismatch ----------------------
+
+
+def test_portfolio_expected_return_raises_universe_mismatch_for_mismatched_weight_mu_tickers() -> (
+    None
+):
+    """`weights.tickers` != `mu.tickers` raises `UniverseMismatch`, not a silent partial sum."""
+    weights = Weights.for_universe(["A", "B"], {"A": 0.5, "B": 0.5})
+    mismatched_mu = ExpectedReturns({"A": 0.10, "C": 0.05})
+
+    with pytest.raises(UniverseMismatch):
+        portfolio_expected_return(weights, mismatched_mu)
+
+
+def test_portfolio_volatility_raises_universe_mismatch_when_weights_and_sigma_tickers_differ() -> (
+    None
+):
+    """`weights.tickers` != `sigma.tickers` raises `UniverseMismatch`, not a silent partial sum."""
+    weights = Weights.for_universe(["A", "B"], {"A": 0.5, "B": 0.5})
+    frame = pd.DataFrame(
+        [[0.04, 0.01], [0.01, 0.09]], index=["A", "C"], columns=["A", "C"]
+    )
+    mismatched_sigma = CovarianceMatrix(
+        frame,
+        shrinkage_intensity=0.0,
+        condition_number=1.0,
+        smallest_eigenvalue=0.03,
+        is_symmetric=True,
+        is_psd=True,
+    )
+
+    with pytest.raises(UniverseMismatch):
+        portfolio_volatility(weights, mismatched_sigma)
+
+
+# --- 19. Sharpe numerator/denominator genuinely share a basis ---------------
+
+
+def test_sharpe_ratio_signature_takes_only_precomputed_scalars_never_weights_mu_or_sigma() -> (
+    None
+):
+    """Structural guarantee: `sharpe_ratio` cannot recompute mu/Sigma from anything -- it has
+    no `weights`/`mu`/`sigma` parameter at all, only the two already-computed scalar
+    results and a risk-free rate, so a numerator and denominator built from mismatched
+    bases can never be silently combined internally.
+    """
+    parameter_names = tuple(inspect.signature(sharpe_ratio).parameters.keys())
+
+    assert parameter_names == ("expected_return", "volatility", "risk_free_rate")
+    assert "weights" not in parameter_names
+    assert "mu" not in parameter_names
+    assert "sigma" not in parameter_names
+
+
+def test_sharpe_ratio_combines_exactly_the_two_arguments_passed_never_a_stored_value() -> None:
+    """A deliberately different `volatility` argument changes the result exactly as the plain
+    formula predicts -- demonstrating `sharpe_ratio` has no independent access to Sigma/mu
+    that could silently disagree with what was actually passed in, i.e. the "shared basis"
+    guarantee is enforced by the values genuinely flowing through the function, not merely
+    documented.
+    """
+    risk_free_rate = 0.02
+    expected_return = portfolio_expected_return(_reference_weights(), _reference_mu())
+    genuine_volatility = portfolio_volatility(_reference_weights(), _reference_sigma())
+
+    genuine_sharpe = sharpe_ratio(expected_return, genuine_volatility, risk_free_rate)
+    assert genuine_sharpe.value == pytest.approx(
+        (expected_return.value - risk_free_rate) / genuine_volatility.value, abs=1e-12
+    )
+
+    # A volatility value unrelated to `_reference_sigma()`. If `sharpe_ratio` secretly
+    # recomputed volatility from some stored/global Sigma rather than using this
+    # argument, the result below would still equal `genuine_sharpe` -- it must not.
+    unrelated_volatility = PortfolioVolatility(value=0.5)
+    result_with_unrelated_volatility = sharpe_ratio(
+        expected_return, unrelated_volatility, risk_free_rate
+    )
+
+    assert result_with_unrelated_volatility.value == pytest.approx(
+        (expected_return.value - risk_free_rate) / 0.5, abs=1e-12
+    )
+    assert result_with_unrelated_volatility.value != pytest.approx(
+        genuine_sharpe.value, rel=1e-6
+    )
+
+
+# --- 20. Non-finite / zero-volatility guards ---------------------------------
+
+
+def test_portfolio_expected_return_raises_portfolio_metric_error_for_a_nan_mu_entry() -> None:
+    """A NaN entry in mu must raise, not silently propagate into a NaN "expected return"."""
+    weights = Weights.for_universe(["A", "B"], {"A": 0.5, "B": 0.5})
+    mu = ExpectedReturns({"A": 0.10, "B": float("nan")})
+
+    with pytest.raises(PortfolioMetricError):
+        portfolio_expected_return(weights, mu)
+
+
+def test_portfolio_volatility_raises_portfolio_metric_error_for_a_zero_variance_portfolio() -> (
+    None
+):
+    """A genuinely zero-variance Sigma (all zero entries) yields zero volatility -- must raise.
+
+    TECH_SPEC.md §4 STAGE 4 FAILURE CONDITION: "portfolio volatility is zero or
+    non-finite."
+    """
+    weights = Weights.for_universe(["A", "B"], {"A": 0.5, "B": 0.5})
+    zero_frame = pd.DataFrame(
+        [[0.0, 0.0], [0.0, 0.0]], index=["A", "B"], columns=["A", "B"]
+    )
+    zero_sigma = CovarianceMatrix(
+        zero_frame,
+        shrinkage_intensity=0.0,
+        condition_number=1.0,
+        smallest_eigenvalue=0.0,
+        is_symmetric=True,
+        is_psd=True,
+    )
+
+    with pytest.raises(PortfolioMetricError):
+        portfolio_volatility(weights, zero_sigma)
+
+
+def test_portfolio_volatility_raises_portfolio_metric_error_for_a_nan_sigma_entry() -> None:
+    """A NaN entry in Sigma must raise, not silently propagate into a NaN volatility."""
+    weights = Weights.for_universe(["A", "B"], {"A": 0.5, "B": 0.5})
+    nan_frame = pd.DataFrame(
+        [[0.04, float("nan")], [float("nan"), 0.09]], index=["A", "B"], columns=["A", "B"]
+    )
+    nan_sigma = CovarianceMatrix(
+        nan_frame,
+        shrinkage_intensity=0.0,
+        condition_number=1.0,
+        smallest_eigenvalue=0.0,
+        is_symmetric=True,
+        is_psd=True,
+    )
+
+    with pytest.raises(PortfolioMetricError):
+        portfolio_volatility(weights, nan_sigma)
+
+
+def test_sharpe_ratio_raises_portfolio_metric_error_for_a_zero_volatility_argument() -> None:
+    """A directly-constructed zero-volatility `PortfolioVolatility` must raise, not divide by zero.
+
+    Defends the same STAGE 4 FAILURE CONDITION at the point `sharpe_ratio` itself
+    computes, independent of whether `portfolio_volatility()` was the source of the
+    (here, deliberately bypassed) guard.
+    """
+    expected_return = portfolio_expected_return(_reference_weights(), _reference_mu())
+    zero_volatility = PortfolioVolatility(value=0.0)
+
+    with pytest.raises(PortfolioMetricError):
+        sharpe_ratio(expected_return, zero_volatility, 0.02)
+
+
+def test_sharpe_ratio_raises_portfolio_metric_error_for_a_non_finite_risk_free_rate() -> None:
+    """A non-finite `risk_free_rate` must raise -- "any metric non-finite" (STAGE 4)."""
+    expected_return = portfolio_expected_return(_reference_weights(), _reference_mu())
+    volatility = portfolio_volatility(_reference_weights(), _reference_sigma())
+
+    with pytest.raises(PortfolioMetricError):
+        sharpe_ratio(expected_return, volatility, float("nan"))
+
+
+def test_portfolio_metric_error_is_a_typed_value_error_not_a_bare_exception() -> None:
+    """`PortfolioMetricError` is a typed, specific exception (TECH_SPEC.md §9) -- not bare."""
+    assert issubclass(PortfolioMetricError, ValueError)
+    assert PortfolioMetricError is not ValueError
+    assert PortfolioMetricError is not Exception
+    assert PortfolioMetricError is not UniverseMismatch
+
+
+# --- 21. VOL_ANN / SHARPE referenced by identity, not restated --------------
+
+
+def test_vol_ann_and_sharpe_are_the_same_objects_as_in_conventions_module() -> None:
+    """analytics.py imports VOL_ANN/SHARPE by identity, not by restating them."""
+    assert VOL_ANN is conventions.VOL_ANN
+    assert SHARPE is conventions.SHARPE
+
+
+def test_portfolio_volatility_records_the_vol_ann_convention_by_identity() -> None:
+    """`PortfolioVolatility.convention` is the actual `VOL_ANN` object, not a copy/restatement."""
+    assert PortfolioVolatility.convention is conventions.VOL_ANN
+
+
+def test_portfolio_sharpe_ratio_records_the_sharpe_convention_by_identity() -> None:
+    """`PortfolioSharpeRatio.convention` is the actual `SHARPE` object, not a copy/restatement."""
+    assert PortfolioSharpeRatio.convention is conventions.SHARPE
+
+
+def test_portfolio_expected_return_records_the_ret_arith_ann_convention_by_identity() -> None:
+    """`PortfolioExpectedReturn.convention` is the actual `RET_ARITH_ANN` object (TECH_SPEC.md §2:
+    portfolio expected return is w^T.mu using RET_ARITH_ANN's mu)."""
+    assert PortfolioExpectedReturn.convention is conventions.RET_ARITH_ANN

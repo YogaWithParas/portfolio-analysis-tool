@@ -109,7 +109,9 @@ from portfolio_decision_engine.domain.conventions import (
     COV_LW_ANN,
     RET_ARITH_ANN,
     RET_CAGR_REALIZED,
+    SHARPE,
     TRADING_DAYS,
+    VOL_ANN,
     Convention,
 )
 from portfolio_decision_engine.domain.portfolio import TickerLabelled, Weights
@@ -627,3 +629,258 @@ def daily_rebalanced_portfolio_returns(returns: ReturnSet, weights: Weights) -> 
     portfolio_returns = weighted.sum(axis=1, skipna=False)
     portfolio_returns.name = "portfolio_daily_rebalanced"
     return portfolio_returns
+
+
+# ============================================================================
+# --- BUILD_BACKLOG.md ticket 1.6 -- portfolio expected return, volatility, --
+# --- Sharpe ratio (VOL_ANN, SHARPE) -----------------------------------------
+# ============================================================================
+#
+# TECH_SPEC.md §2: `VOL_ANN` = "sqrt(w^T . Sigma . w), Sigma annualised x
+# 252"; `SHARPE` = "(RET_ARITH_ANN - rf) / VOL_ANN", "numerator and
+# denominator must share a basis". TECH_SPEC.md §4 STAGE 4 ANALYZE's
+# PROCESS step: "Align weights to mu/Sigma by ticker label; compute
+# expected return w^T . mu, volatility sqrt(w^T . Sigma . w), Sharpe". This
+# section implements exactly that slice of STAGE 4's logic as plain domain
+# functions -- combining `Weights` (ticket 1.2), `ExpectedReturns` (ticket
+# 1.3) and `CovarianceMatrix` (ticket 1.5) at the portfolio level for the
+# first time. `pipeline/` STAGE 4 itself remains an untouched placeholder
+# until a later ticket wires it up.
+#
+# Alignment: every vector/matrix entry used below is looked up by ticker
+# string (`weights[t]`, `mu[t]`, `sigma[t_i, t_j]`) against the canonical
+# `weights.tickers` (sorted) ordering -- never a positional zip of two
+# independently-ordered sequences, consistent with this repository's
+# ticker-labelled convention throughout `domain/portfolio.py` and this
+# module.
+#
+# Label validation: `portfolio_expected_return` and `portfolio_volatility`
+# each validate their own inputs via `Weights.for_universe(other.tickers,
+# weights.as_dict())` -- the identical validating-construction call
+# `daily_rebalanced_portfolio_returns` (ticket 1.4) already uses to check
+# `weights.tickers` against another ticker-labelled structure's tickers --
+# raising `UniverseMismatch` on any mismatch, per STAGE 4's explicit
+# FAILURE CONDITION "weight labels do not match mu/Sigma labels exactly".
+#
+# Shared basis, by construction: `sharpe_ratio` takes the already-computed
+# `PortfolioExpectedReturn` and `PortfolioVolatility` values -- not
+# `weights`/`mu`/`sigma` to recompute a numerator/denominator from -- plus
+# a plain `risk_free_rate`. There is no argument through which a caller
+# could hand `sharpe_ratio` a numerator derived from one mu and a
+# denominator derived from a different, unrelated Sigma: the function has
+# nothing to recompute from, only the two already-computed scalars to
+# combine. That is what "numerator and denominator must share a basis"
+# (TECH_SPEC.md §2) means structurally here, not merely by convention or
+# documentation -- see `test_analytics.py`'s ticket 1.6 section for a test
+# that inspects `sharpe_ratio`'s own signature to pin this down, plus a
+# test demonstrating it never reaches back into a stored mu/Sigma.
+#
+# `PortfolioMetricError` (not one of TECH_SPEC.md §9's five named domain
+# exceptions) is raised for STAGE 4's other FAILURE CONDITIONS: "portfolio
+# volatility is zero or non-finite" and "any metric non-finite". None of
+# the five named exceptions (`DataQualityFailure`, `InsufficientHistory`,
+# `MandateInfeasible`, `ConventionMismatch`, `UniverseMismatch`) describe
+# this failure mode -- it is not a ticker-label mismatch (that is
+# `UniverseMismatch`, raised separately per the paragraph above), not
+# insufficient input history, not an infeasible mandate, and not a
+# convention-identity mismatch -- so a new, precisely-named exception is
+# introduced, mirroring ticket 1.5's `CovarianceIntegrityError` precedent
+# for the same reasoning.
+
+
+class PortfolioMetricError(ValueError):
+    """Raised when a portfolio-level metric is zero-volatility or non-finite.
+
+    TECH_SPEC.md §4 STAGE 4 FAILURE CONDITION: "portfolio volatility is
+    zero or non-finite ... any metric non-finite." Deliberately not one of
+    TECH_SPEC.md §9's five named domain exceptions (`DataQualityFailure`,
+    `InsufficientHistory`, `MandateInfeasible`, `ConventionMismatch`,
+    `UniverseMismatch`) -- see this module's ticket 1.6 section docstring
+    for why none of those fit this failure mode. This is a defensive check
+    on a computed numeric result itself, mirroring ticket 1.5's
+    `CovarianceIntegrityError` precedent.
+    """
+
+
+@dataclass(frozen=True)
+class PortfolioExpectedReturn:
+    """Portfolio-level w^T . mu, per `RET_ARITH_ANN`'s mu (TECH_SPEC.md §2).
+
+    A single float, `.value`, plus `.convention` recording (by identity)
+    that this value derives from `RET_ARITH_ANN`-basis mu -- the same
+    convention `ExpectedReturns` (ticket 1.3) carries per-ticker.
+    TECH_SPEC.md §2's "why arithmetic on the plane" note: "mu_p = w^T . mu
+    holds exactly for arithmetic returns, so every plotted point is
+    computed by the same operation."
+    """
+
+    value: float
+
+    convention: ClassVar[Convention] = RET_ARITH_ANN
+
+    def __repr__(self) -> str:
+        return f"PortfolioExpectedReturn(value={self.value!r})"
+
+
+@dataclass(frozen=True)
+class PortfolioVolatility:
+    """Portfolio-level sqrt(w^T . Sigma . w), per `VOL_ANN` (TECH_SPEC.md §2)."""
+
+    value: float
+
+    convention: ClassVar[Convention] = VOL_ANN
+
+    def __repr__(self) -> str:
+        return f"PortfolioVolatility(value={self.value!r})"
+
+
+@dataclass(frozen=True)
+class PortfolioSharpeRatio:
+    """Portfolio-level Sharpe ratio, per `SHARPE` (TECH_SPEC.md §2).
+
+    `.risk_free_rate` is carried alongside `.value` so it can be
+    "displayed with the Sharpe ratio" per TECH_SPEC.md §2's risk-free-rate
+    row, rather than being a number the caller must separately remember to
+    attach.
+    """
+
+    value: float
+    risk_free_rate: float
+
+    convention: ClassVar[Convention] = SHARPE
+
+    def __repr__(self) -> str:
+        return (
+            f"PortfolioSharpeRatio(value={self.value!r}, "
+            f"risk_free_rate={self.risk_free_rate!r})"
+        )
+
+
+def portfolio_expected_return(weights: Weights, mu: ExpectedReturns) -> PortfolioExpectedReturn:
+    """Portfolio expected return w^T . mu, aligned to `weights` by ticker label.
+
+    `weights.tickers` must exactly match `mu.tickers`; a mismatch raises
+    `UniverseMismatch` (via `Weights.for_universe`'s validating
+    constructor -- the same call `daily_rebalanced_portfolio_returns`
+    (ticket 1.4) already uses to check one ticker-labelled structure's
+    tickers against another's), per TECH_SPEC.md §4 STAGE 4's FAILURE
+    CONDITION "weight labels do not match mu/Sigma labels exactly".
+
+    Every term is looked up by ticker string (`weights[ticker] *
+    mu[ticker]`), summed over `weights.tickers`'s sorted order -- never a
+    positional zip of two differently-ordered sequences.
+
+    Raises `PortfolioMetricError` if the resulting value is non-finite.
+    """
+    # Validates weights.tickers == mu.tickers exactly; raises UniverseMismatch
+    # on mismatch. The returned Weights object itself is not needed further.
+    Weights.for_universe(mu.tickers, weights.as_dict())
+
+    tickers = weights.tickers
+    value = float(sum(weights[ticker] * mu[ticker] for ticker in tickers))
+
+    if not np.isfinite(value):
+        raise PortfolioMetricError(
+            f"portfolio expected return is non-finite ({value!r}) -- check "
+            "weights and mu for NaN/inf entries"
+        )
+
+    return PortfolioExpectedReturn(value=value)
+
+
+def portfolio_volatility(weights: Weights, sigma: CovarianceMatrix) -> PortfolioVolatility:
+    """Portfolio volatility sqrt(w^T . Sigma . w), aligned to `weights` by ticker label.
+
+    `weights.tickers` must exactly match `sigma.tickers`; a mismatch
+    raises `UniverseMismatch` (via `Weights.for_universe`), per
+    TECH_SPEC.md §4 STAGE 4's FAILURE CONDITION "weight labels do not
+    match mu/Sigma labels exactly" -- see `portfolio_expected_return`'s
+    docstring for the same mechanism applied to mu.
+
+    Both `w` and `Sigma` are built from `weights.tickers`'s sorted order,
+    looking up every entry by ticker string (`weights[t]`, `sigma[t_i,
+    t_j]`) -- never a positional array built from some other, unverified
+    ordering.
+
+    Raises `PortfolioMetricError` if the variance w^T . Sigma . w is
+    negative or non-finite, or if the resulting volatility is zero or
+    non-finite -- TECH_SPEC.md §4 STAGE 4's FAILURE CONDITION "portfolio
+    volatility is zero or non-finite".
+    """
+    # Validates weights.tickers == sigma.tickers exactly; raises
+    # UniverseMismatch on mismatch.
+    Weights.for_universe(sigma.tickers, weights.as_dict())
+
+    tickers = weights.tickers
+    weight_vector = np.array([weights[ticker] for ticker in tickers], dtype=float)
+    sigma_matrix = np.array(
+        [[sigma[ticker_i, ticker_j] for ticker_j in tickers] for ticker_i in tickers],
+        dtype=float,
+    )
+    variance = float(weight_vector @ sigma_matrix @ weight_vector)
+
+    if not np.isfinite(variance) or variance < 0.0:
+        raise PortfolioMetricError(
+            f"portfolio variance (w^T . Sigma . w) is negative or non-finite "
+            f"({variance!r}) -- this should not occur for a symmetric PSD "
+            "Sigma; check weights and Sigma"
+        )
+
+    volatility = float(np.sqrt(variance))
+
+    if not np.isfinite(volatility) or volatility <= 0.0:
+        raise PortfolioMetricError(
+            f"portfolio volatility is zero or non-finite ({volatility!r}) -- "
+            "Sharpe ratio and risk contribution are undefined for a "
+            "zero-volatility portfolio"
+        )
+
+    return PortfolioVolatility(value=volatility)
+
+
+def sharpe_ratio(
+    expected_return: PortfolioExpectedReturn,
+    volatility: PortfolioVolatility,
+    risk_free_rate: float,
+) -> PortfolioSharpeRatio:
+    """Sharpe ratio (RET_ARITH_ANN-basis expected return - rf) / VOL_ANN-basis volatility.
+
+    Takes the *already-computed* `PortfolioExpectedReturn` and
+    `PortfolioVolatility` values -- not `weights`/`mu`/`sigma` to
+    recompute an expected return or volatility from -- so the numerator
+    and denominator structurally share a basis (TECH_SPEC.md §2's SHARPE
+    row: "numerator and denominator must share a basis"): there is no
+    argument to this function from which a caller could supply a
+    numerator derived from one mu and a denominator derived from a
+    different, unrelated Sigma. Call `portfolio_expected_return()` and
+    `portfolio_volatility()` with the *same* `weights`, `mu` and `sigma`
+    objects, and pass their results here.
+
+    `risk_free_rate` is a plain float (TECH_SPEC.md §2: "Risk-free rate |
+    Configuration value, displayed with the Sharpe ratio") -- no config
+    loader exists yet in this repository (ticket 1.6's scope note), so it
+    is accepted directly rather than read from a `RunConfig`.
+
+    Raises `PortfolioMetricError` if `risk_free_rate` is non-finite, if
+    `volatility.value` is zero or non-finite (re-defends the same STAGE 4
+    FAILURE CONDITION `portfolio_volatility()` already checks, in case a
+    caller constructs a `PortfolioVolatility` directly rather than via
+    `portfolio_volatility()`), or if the resulting Sharpe ratio itself is
+    non-finite.
+    """
+    if not np.isfinite(risk_free_rate):
+        raise PortfolioMetricError(f"risk_free_rate is non-finite ({risk_free_rate!r})")
+
+    volatility_value = volatility.value
+    if not np.isfinite(volatility_value) or volatility_value <= 0.0:
+        raise PortfolioMetricError(
+            f"portfolio volatility is zero or non-finite ({volatility_value!r}) "
+            "-- Sharpe ratio is undefined for a zero-volatility portfolio"
+        )
+
+    value = (expected_return.value - risk_free_rate) / volatility_value
+
+    if not np.isfinite(value):
+        raise PortfolioMetricError(f"Sharpe ratio is non-finite ({value!r})")
+
+    return PortfolioSharpeRatio(value=value, risk_free_rate=risk_free_rate)
