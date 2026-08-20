@@ -47,17 +47,23 @@ from __future__ import annotations
 
 from fractions import Fraction
 
+import numpy as np
 import pandas as pd
 import pytest
+from sklearn.covariance import LedoitWolf
 
 from portfolio_decision_engine.domain import conventions
 from portfolio_decision_engine.domain.analytics import (
+    COV_LW_ANN,
     RET_ARITH_ANN,
     RET_CAGR_REALIZED,
     TRADING_DAYS,
+    CovarianceIntegrityError,
+    CovarianceMatrix,
     ExpectedReturns,
     RealizedCAGR,
     ReturnSet,
+    covariance_matrix,
     daily_rebalanced_portfolio_returns,
     daily_simple_returns,
     expected_returns,
@@ -613,3 +619,340 @@ def test_realized_cagr_result_repr_names_the_value_and_marks_it_backward_looking
 
     assert "backward_looking=True" in repr(result)
     assert "0.15" in repr(result)
+
+
+# ============================================================================
+# Ticket 1.5 -- COV_LW_ANN (Ledoit-Wolf covariance): covariance_matrix()
+# ============================================================================
+#
+# AC: "Symmetric, PSD; shrinkage intensity exposed and logged."
+#
+# 10. A realistic multi-asset (3-ticker) synthetic price panel, generated
+#     from a known, genuinely correlated (non-diagonal) true daily
+#     covariance matrix with enough observations (250) for Ledoit-Wolf to
+#     produce a meaningful, non-degenerate shrinkage estimate.
+# 11. Genuine symmetry (`Sigma[i, j] == Sigma[j, i]` for real ticker pairs,
+#     not merely `.is_symmetric` trusted at face value) and genuine PSD-ness
+#     (eigenvalues verified directly via `numpy.linalg.eigvalsh` on the
+#     result's own data, not merely `.is_psd` trusted).
+# 12. `.shrinkage_intensity` is a real, accessible float in [0, 1].
+# 13. Ticker-labelled access works by ticker pair; no positional fallback.
+# 14. `TRADING_DAYS`/`COV_LW_ANN` referenced by identity.
+# 15. Independent verification of the annualisation factor: a `LedoitWolf`
+#     instance fit directly in this test (a separate estimator, not the one
+#     `covariance_matrix()` constructs internally) on the identical input
+#     array, with its raw `.covariance_` multiplied by `TRADING_DAYS.value`
+#     in the test's own arithmetic, is compared entrywise against
+#     `covariance_matrix()`'s result. Ledoit-Wolf shrinkage is not an
+#     exactly-reproducible-by-hand quantity the way ticket 1.3/1.4's plain
+#     arithmetic mean/compounding was (per this ticket's own scope note),
+#     so this is the genuinely independent verification angle used here in
+#     place of a hand-derived `Fraction` reference: it exercises this
+#     module's own responsibility (correct column ordering into the fit,
+#     and correct annualisation by `TRADING_DAYS.value`) via a completely
+#     separate call path that does not reuse any object `covariance_matrix()`
+#     constructed.
+# 16. NaN handling, empty-input handling, and the `CovarianceIntegrityError`
+#     type itself.
+
+
+_COVARIANCE_TICKERS = ("ALPHA", "BETA", "GAMMA")
+
+# A Cholesky-style loading matrix L (lower-triangular, strictly positive
+# diagonal) guarantees TRUE_DAILY_COV = L @ L.T is symmetric PSD -- required
+# by `numpy.random.default_rng().multivariate_normal`, and deliberately
+# constructed with nonzero off-diagonal terms so the three synthetic tickers
+# are genuinely cross-correlated (not independent), giving Ledoit-Wolf real
+# off-diagonal structure to shrink.
+_LOADING_MATRIX = np.array(
+    [
+        [0.020, 0.000, 0.000],
+        [0.010, 0.015, 0.000],
+        [0.005, 0.005, 0.012],
+    ]
+)
+_TRUE_DAILY_COV = _LOADING_MATRIX @ _LOADING_MATRIX.T
+_TRUE_DAILY_MEAN = np.array([0.0003, 0.0002, 0.0001])
+
+
+def _synthetic_correlated_price_panel(
+    n_observations: int = 250, seed: int = 20240815
+) -> pd.DataFrame:
+    """A 3-ticker price panel whose daily returns are drawn from a known, correlated covariance.
+
+    Deterministic (fixed seed): `n_observations` daily returns are drawn
+    from `multivariate_normal(_TRUE_DAILY_MEAN, _TRUE_DAILY_COV)`, then
+    compounded into a price path starting at 100 for each ticker -- giving
+    `covariance_matrix()` a large enough (250-observation), genuinely
+    cross-correlated joint sample to produce a meaningful, non-degenerate
+    Ledoit-Wolf shrinkage estimate (not the near-0 or near-1 boundary a
+    tiny or perfectly diagonal sample could trivially produce).
+    """
+    rng = np.random.default_rng(seed)
+    daily_returns = rng.multivariate_normal(
+        mean=_TRUE_DAILY_MEAN, cov=_TRUE_DAILY_COV, size=n_observations
+    )
+    dates = pd.date_range("2021-01-04", periods=n_observations + 1, freq="B")
+    prices = np.empty((n_observations + 1, len(_COVARIANCE_TICKERS)))
+    prices[0, :] = 100.0
+    for t in range(1, n_observations + 1):
+        prices[t, :] = prices[t - 1, :] * (1.0 + daily_returns[t - 1, :])
+    return pd.DataFrame(prices, index=dates, columns=list(_COVARIANCE_TICKERS))
+
+
+# --- 10/14. Ticker-labelled axes match the input universe; identity refs --
+
+
+def test_covariance_matrix_is_ticker_labelled_on_both_axes_matching_the_input_universe() -> None:
+    """AC (STAGE 3 FAILURE CONDITION): axis labels of Sigma must match the universe exactly."""
+    prices = _synthetic_correlated_price_panel()
+    returns = daily_simple_returns(prices)
+
+    sigma = covariance_matrix(returns)
+
+    assert isinstance(sigma, CovarianceMatrix)
+    assert sigma.tickers == returns.tickers
+    assert sigma.tickers == tuple(sorted(_COVARIANCE_TICKERS))
+
+
+def test_covariance_matrix_tickers_property_is_sorted_regardless_of_input_column_order() -> None:
+    """`.tickers` is deterministically sorted (TECH_SPEC.md §7) regardless of input column order."""
+    prices = _synthetic_correlated_price_panel()[["GAMMA", "ALPHA", "BETA"]]
+    returns = daily_simple_returns(prices)
+
+    sigma = covariance_matrix(returns)
+
+    assert sigma.tickers == ("ALPHA", "BETA", "GAMMA")
+
+
+def test_trading_days_and_cov_lw_ann_are_the_same_objects_as_in_conventions_module() -> None:
+    """analytics.py imports TRADING_DAYS/COV_LW_ANN by identity, not by restating them."""
+    assert TRADING_DAYS is conventions.TRADING_DAYS
+    assert COV_LW_ANN is conventions.COV_LW_ANN
+
+
+def test_covariance_matrix_records_the_cov_lw_ann_convention_by_identity() -> None:
+    """`CovarianceMatrix.convention` is the actual `COV_LW_ANN` object, not a copy/restatement."""
+    assert CovarianceMatrix.convention is conventions.COV_LW_ANN
+
+
+# --- 11. Genuine symmetry and genuine PSD-ness ------------------------------
+
+
+def test_covariance_matrix_is_genuinely_symmetric_for_every_real_ticker_pair() -> None:
+    """`Sigma[i, j] == Sigma[j, i]` is checked for real ticker pairs, not merely trusted."""
+    prices = _synthetic_correlated_price_panel()
+    returns = daily_simple_returns(prices)
+
+    sigma = covariance_matrix(returns)
+
+    assert sigma.is_symmetric is True
+    for ticker_i in sigma.tickers:
+        for ticker_j in sigma.tickers:
+            assert sigma[ticker_i, ticker_j] == pytest.approx(
+                sigma[ticker_j, ticker_i], abs=1e-9
+            )
+
+
+def test_covariance_matrix_is_genuinely_positive_semidefinite() -> None:
+    """All eigenvalues of the result's own data are approximately >= 0, verified via eigvalsh."""
+    prices = _synthetic_correlated_price_panel()
+    returns = daily_simple_returns(prices)
+
+    sigma = covariance_matrix(returns)
+
+    eigenvalues = np.linalg.eigvalsh(sigma.as_dataframe().to_numpy())
+
+    assert sigma.is_psd is True
+    assert eigenvalues.min() >= -1e-6  # approximately zero, generous test-level float tolerance
+    assert sigma.smallest_eigenvalue == pytest.approx(float(eigenvalues.min()), abs=1e-6)
+
+
+def test_covariance_matrix_remains_psd_even_for_near_duplicate_highly_collinear_assets() -> None:
+    """Ledoit-Wolf shrinkage keeps Sigma PSD even for a near-singular raw sample covariance.
+
+    TWIN is ORIGINAL scaled by a near-1 factor plus a tiny amount of its
+    own independent noise -- highly, but not perfectly, collinear with
+    ORIGINAL. The *unshrunk* sample covariance of such a pair is close to
+    singular (smallest eigenvalue near zero); Ledoit-Wolf's shrinkage
+    toward a diagonal target is precisely what keeps the *shrunk* result
+    safely PSD in this regime.
+    """
+    rng = np.random.default_rng(99)
+    n_observations = 200
+    base_returns = rng.normal(loc=0.0004, scale=0.015, size=n_observations)
+    twin_returns = base_returns * 1.0003 + rng.normal(loc=0.0, scale=0.0005, size=n_observations)
+
+    dates = pd.date_range("2022-01-03", periods=n_observations + 1, freq="B")
+    original_prices = [100.0]
+    twin_prices = [100.0]
+    for r_orig, r_twin in zip(base_returns, twin_returns, strict=True):
+        original_prices.append(original_prices[-1] * (1.0 + r_orig))
+        twin_prices.append(twin_prices[-1] * (1.0 + r_twin))
+    prices = pd.DataFrame(
+        {"ORIGINAL": original_prices, "TWIN": twin_prices}, index=dates
+    )
+
+    returns = daily_simple_returns(prices)
+    sigma = covariance_matrix(returns)
+
+    eigenvalues = np.linalg.eigvalsh(sigma.as_dataframe().to_numpy())
+
+    assert sigma.is_psd is True
+    assert eigenvalues.min() >= -1e-6
+    assert np.isfinite(sigma.condition_number)
+
+
+# --- 12. shrinkage_intensity is a real, accessible float in [0, 1] ---------
+
+
+def test_shrinkage_intensity_is_a_real_float_in_the_zero_one_range() -> None:
+    """AC: "shrinkage intensity exposed" -- a real, accessible `float`, always in [0, 1]."""
+    prices = _synthetic_correlated_price_panel()
+    returns = daily_simple_returns(prices)
+
+    sigma = covariance_matrix(returns)
+
+    assert isinstance(sigma.shrinkage_intensity, float)
+    assert 0.0 <= sigma.shrinkage_intensity <= 1.0
+
+
+# --- 13. Ticker-labelled access by pair; no positional fallback ------------
+
+
+def test_covariance_matrix_access_by_ticker_pair_works_via_getitem_and_explicit_method() -> None:
+    """`sigma['ALPHA', 'BETA']` and `sigma.covariance('ALPHA', 'BETA')` agree, by ticker pair."""
+    prices = _synthetic_correlated_price_panel()
+    returns = daily_simple_returns(prices)
+
+    sigma = covariance_matrix(returns)
+
+    via_getitem = sigma["ALPHA", "BETA"]
+    via_method = sigma.covariance("ALPHA", "BETA")
+
+    assert isinstance(via_getitem, float)
+    assert via_getitem == via_method
+    # Sigma['ALPHA', 'ALPHA'] is ALPHA's own annualised variance -- strictly positive.
+    assert sigma["ALPHA", "ALPHA"] > 0.0
+
+
+def test_covariance_matrix_has_no_meaningful_positional_fallback() -> None:
+    """`sigma[0]` raises `TypeError`; an unknown ticker raises `KeyError` -- no silent default."""
+    prices = _synthetic_correlated_price_panel()
+    returns = daily_simple_returns(prices)
+
+    sigma = covariance_matrix(returns)
+
+    with pytest.raises(TypeError):
+        _ = sigma[0]  # type: ignore[index]
+
+    with pytest.raises(KeyError):
+        _ = sigma["ALPHA", "NOT_A_REAL_TICKER"]
+
+
+# --- 15. Independent verification of TRADING_DAYS.value annualisation ------
+
+
+def test_covariance_matrix_values_match_an_independently_fit_ledoit_wolf_times_trading_days() -> (
+    None
+):
+    """A separately-fit `LedoitWolf`, annualised by `TRADING_DAYS.value` in this test, matches.
+
+    This `LedoitWolf` instance is constructed and fit here, independently
+    of anything `covariance_matrix()` builds internally -- it exercises the
+    same underlying algorithm (per TECH_SPEC.md §1's technology decision,
+    trusted as correct) but the multiplication by `TRADING_DAYS.value` is
+    this test's own arithmetic, not a call into `covariance_matrix()`.
+    Agreement here demonstrates `covariance_matrix()` feeds the joint
+    sample in the correct (ticker-sorted) column order and annualises by
+    exactly `TRADING_DAYS.value` -- not, e.g., `sqrt(TRADING_DAYS.value)`
+    or an unrelated/hardcoded factor.
+    """
+    prices = _synthetic_correlated_price_panel()
+    returns = daily_simple_returns(prices)
+
+    sigma = covariance_matrix(returns)
+
+    ordered_tickers = list(returns.tickers)
+    values = returns.as_dataframe()[ordered_tickers].to_numpy(dtype=float)
+
+    reference_estimator = LedoitWolf().fit(values)
+    reference_annualised = reference_estimator.covariance_ * TRADING_DAYS_VALUE
+
+    result_frame = sigma.as_dataframe().loc[ordered_tickers, ordered_tickers].to_numpy()
+
+    assert result_frame == pytest.approx(reference_annualised, abs=1e-8, rel=1e-8)
+    assert sigma.shrinkage_intensity == pytest.approx(
+        float(reference_estimator.shrinkage_), abs=1e-12
+    )
+
+
+# --- 16. NaN handling, empty input, and CovarianceIntegrityError -----------
+
+
+def test_covariance_matrix_raises_value_error_for_a_nan_in_the_return_panel() -> None:
+    """A NaN anywhere in the joint return panel must raise, not silently propagate or get filled."""
+    prices = pd.DataFrame(
+        {
+            "TICKER_A": [100.0, 105.0, 100.0, 110.0, 99.0, 101.0],
+            "TICKER_B": [200.0, 220.0, float("nan"), 220.0, 242.0, 250.0],
+        },
+        index=_dates(6),
+    )
+    returns = daily_simple_returns(prices)
+
+    with pytest.raises(ValueError):
+        covariance_matrix(returns)
+
+
+def test_covariance_matrix_raises_value_error_for_a_return_set_with_no_tickers() -> None:
+    """A `ReturnSet` with no columns at all has no universe to estimate Sigma over."""
+    no_ticker_frame = pd.DataFrame(index=_dates(5))
+    returns = ReturnSet(no_ticker_frame)
+
+    with pytest.raises(ValueError):
+        covariance_matrix(returns)
+
+
+def test_covariance_matrix_raises_value_error_for_an_empty_return_panel() -> None:
+    """A `ReturnSet` with columns but zero rows has no observations to estimate Sigma from."""
+    empty_frame = pd.DataFrame({"TICKER_A": [], "TICKER_B": []}, index=pd.DatetimeIndex([]))
+    returns = ReturnSet(empty_frame)
+
+    with pytest.raises(ValueError):
+        covariance_matrix(returns)
+
+
+def test_covariance_integrity_error_is_a_typed_value_error_not_a_bare_exception() -> None:
+    """`CovarianceIntegrityError` is a typed, specific exception (TECH_SPEC.md §9) -- not bare."""
+    assert issubclass(CovarianceIntegrityError, ValueError)
+    assert CovarianceIntegrityError is not ValueError
+    assert CovarianceIntegrityError is not Exception
+
+
+# --- repr -------------------------------------------------------------------
+
+
+def test_covariance_matrix_len_is_the_number_of_ticker_rows() -> None:
+    """`len(sigma)` reports the number of rows in the ticker-labelled matrix (== ticker count)."""
+    prices = _synthetic_correlated_price_panel()
+    returns = daily_simple_returns(prices)
+
+    sigma = covariance_matrix(returns)
+
+    assert len(sigma) == len(_COVARIANCE_TICKERS)
+
+
+def test_covariance_matrix_repr_names_the_type_tickers_and_diagnostics() -> None:
+    """`repr(CovarianceMatrix(...))` surfaces tickers and the key diagnostic values."""
+    prices = _synthetic_correlated_price_panel()
+    returns = daily_simple_returns(prices)
+
+    sigma = covariance_matrix(returns)
+    text = repr(sigma)
+
+    assert "CovarianceMatrix" in text
+    assert "ALPHA" in text and "BETA" in text and "GAMMA" in text
+    assert "shrinkage_intensity" in text
+    assert "is_symmetric=True" in text
+    assert "is_psd=True" in text

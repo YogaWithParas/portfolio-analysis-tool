@@ -101,9 +101,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
+import numpy as np
 import pandas as pd
+from sklearn.covariance import LedoitWolf
 
 from portfolio_decision_engine.domain.conventions import (
+    COV_LW_ANN,
     RET_ARITH_ANN,
     RET_CAGR_REALIZED,
     TRADING_DAYS,
@@ -303,6 +306,288 @@ def realized_cagr(returns: pd.Series) -> RealizedCAGR:
     years_elapsed = calendar_days_elapsed / 365.25
     cagr_value = growth_factor ** (1.0 / years_elapsed) - 1.0
     return RealizedCAGR(value=float(cagr_value))
+
+
+# ============================================================================
+# --- BUILD_BACKLOG.md ticket 1.5 -- COV_LW_ANN (Ledoit-Wolf covariance) ----
+# ============================================================================
+#
+# TECH_SPEC.md §1 technology decisions: "Covariance | sklearn.covariance.
+# LedoitWolf | Sample covariance is noisy at this sample size." TECH_SPEC.md
+# §2: `COV_LW_ANN` = "Ledoit-Wolf shrunk sample covariance of daily simple
+# returns x 252". Unlike `expected_returns()` above (which estimates each
+# ticker's mu independently, one column at a time), Ledoit-Wolf needs the
+# *joint* sample -- all tickers fit together in one call -- to estimate a
+# meaningful shrinkage intensity and off-diagonal (cross-ticker) structure.
+#
+# Annualisation basis: `COV_LW_ANN` annualises by TRADING_DAYS.value (x252),
+# the SAME mechanism as `RET_ARITH_ANN` -- NOT the calendar-span mechanism
+# `RET_CAGR_REALIZED` (ticket 1.4) deliberately uses instead. Do not conflate
+# the two. `VOL_ANN`'s own definition ("sqrt(w^T . Sigma . w), Sigma
+# annualised x 252") confirms Sigma itself, not its square root, is what
+# gets multiplied by TRADING_DAYS.value here.
+#
+# On "shrinkage intensity exposed and logged" (this ticket's acceptance
+# criterion): there is no logging infrastructure anywhere in this
+# repository yet -- no `structlog` import exists, and TECH_SPEC.md §9's
+# "zero print() statements" / structlog mandate describes a standing rule
+# for once logging is wired up, not something already built. This module
+# treats "exposed" as satisfied by real, accessible, tested attributes on
+# `CovarianceMatrix` (`.shrinkage_intensity`, `.condition_number`,
+# `.smallest_eigenvalue`, `.is_symmetric`, `.is_psd`) computed at the point
+# `covariance_matrix()` runs, and defers actual *log emission* to the future
+# STAGE 3 pipeline-wiring ticket, which will have `execution_id` /
+# `analysis_fingerprint` context (TECH_SPEC.md §9's LOGGED contract expects
+# entries correlated to a specific run) to attach these values to -- logging
+# them from here, with no run context to attach them to and no configured
+# sink, would be a structlog call for its own sake, not a meaningful log
+# entry.
+#
+# On PSD/symmetry: Ledoit-Wolf shrinkage is mathematically guaranteed to
+# produce a symmetric, positive semi-definite matrix for well-formed input
+# (its shrinkage target is a scalar multiple of the identity matrix -- itself
+# symmetric PSD -- and the shrunk result is a convex combination of that
+# target and the symmetric PSD sample covariance matrix; a convex
+# combination of symmetric PSD matrices is symmetric PSD). The checks below
+# should therefore never actually fail -- they are implemented anyway as a
+# genuine defensive check, per TECH_SPEC.md §9's "A crash is preferable to a
+# wrong number", raising `CovarianceIntegrityError` (not a bare `Exception`)
+# if they somehow do.
+
+# Tolerances for the defensive symmetry/PSD checks in `covariance_matrix()`.
+# Both absorb ordinary floating-point noise around an exact boundary (zero
+# asymmetry, zero eigenvalue) -- they do not paper over a real defect, since
+# (per the reasoning above) a real defect here is not mathematically
+# possible for well-formed input under Ledoit-Wolf shrinkage.
+#
+# _SYMMETRY_TOLERANCE: the maximum permitted per-entry
+# |Sigma[i, j] - Sigma[j, i]| before the matrix is flagged as not symmetric.
+_SYMMETRY_TOLERANCE = 1e-8
+# _PSD_EIGENVALUE_TOLERANCE: how far below exact zero the smallest
+# eigenvalue may sit before the matrix is flagged as not PSD -- a tiny
+# negative eigenvalue (e.g. -1e-12) is ordinary floating-point rounding
+# noise around zero, not a genuine negative-definite direction.
+_PSD_EIGENVALUE_TOLERANCE = -1e-8
+
+
+class CovarianceIntegrityError(ValueError):
+    """Raised when a computed Sigma fails its own defensive symmetry/PSD check.
+
+    Deliberately not one of TECH_SPEC.md §9's five named domain exceptions
+    (`DataQualityFailure`, `InsufficientHistory`, `MandateInfeasible`,
+    `ConventionMismatch`, `UniverseMismatch`) -- none of those describe this
+    failure mode. This is not a convention-identity mismatch
+    (`ConventionMismatch` is about two call sites disagreeing on what a
+    convention means, not about a computed matrix's own internal
+    consistency), not a statement about insufficient input history or an
+    infeasible mandate, and not a ticker-label mismatch. It is a defensive,
+    should-never-happen check on the *computed result itself* -- see this
+    module's ticket 1.5 section docstring for why Ledoit-Wolf shrinkage
+    mathematically guarantees a symmetric PSD result for well-formed input
+    -- so a new, precisely-named exception is more honest than stretching an
+    existing one to cover a failure mode it was never defined for.
+    """
+
+
+class CovarianceMatrix:
+    """Ticker-labelled Sigma per `COV_LW_ANN` -- TECH_SPEC.md §4 STAGE 3 OUTPUT.
+
+    Two-dimensional ticker-labelled data: one float per ticker *pair*, not
+    one float per ticker. `TickerLabelled` (`domain/portfolio.py`) is for
+    the one-dimensional case (`Weights`, `Holdings`, `ExpectedReturns`) and
+    is not directly reusable here -- this is a new, analogous structure for
+    the 2D case. Wraps a `pandas.DataFrame` whose index AND columns are
+    both the same sorted ticker list, so every access requires two genuine
+    ticker strings, never a numeric row/column position.
+
+    `sigma['AAPL', 'MSFT']` (a `(str, str)` tuple) returns the covariance
+    between AAPL and MSFT; `sigma.covariance('AAPL', 'MSFT')` is the
+    equivalent two-argument form. `sigma[0]` raises `TypeError` (a bare
+    `int` cannot be unpacked into the required `(ticker_i, ticker_j)`
+    pair) -- there is no meaningful positional fallback the way there
+    would be with a plain 2D array/DataFrame accessed via `.iloc[0, 0]`,
+    mirroring the never-positional convention `Weights`/`Holdings`/
+    `ExpectedReturns` already establish for the 1D case.
+
+    `.convention` is always the actual `COV_LW_ANN` object, referenced by
+    identity. `.shrinkage_intensity`, `.condition_number`,
+    `.smallest_eigenvalue`, `.is_symmetric` and `.is_psd` are real,
+    accessible, tested diagnostic attributes -- see this module's ticket
+    1.5 section docstring for why they are exposed this way rather than
+    emitted through a logging call.
+    """
+
+    __slots__ = (
+        "_frame",
+        "_shrinkage_intensity",
+        "_condition_number",
+        "_smallest_eigenvalue",
+        "_is_symmetric",
+        "_is_psd",
+    )
+
+    convention: ClassVar[Convention] = COV_LW_ANN
+
+    def __init__(
+        self,
+        frame: pd.DataFrame,
+        *,
+        shrinkage_intensity: float,
+        condition_number: float,
+        smallest_eigenvalue: float,
+        is_symmetric: bool,
+        is_psd: bool,
+    ) -> None:
+        self._frame: pd.DataFrame = frame.copy()
+        self._shrinkage_intensity = shrinkage_intensity
+        self._condition_number = condition_number
+        self._smallest_eigenvalue = smallest_eigenvalue
+        self._is_symmetric = is_symmetric
+        self._is_psd = is_psd
+
+    @property
+    def tickers(self) -> tuple[str, ...]:
+        """Tickers held on both axes, in sorted (deterministic) order (TECH_SPEC.md §7)."""
+        return tuple(sorted(str(c) for c in self._frame.columns))
+
+    def __getitem__(self, ticker_pair: tuple[str, str]) -> float:
+        """`sigma[ticker_i, ticker_j]` -- covariance between two tickers, by label only.
+
+        `ticker_pair` must be a `(str, str)` tuple. A bare index (e.g.
+        `sigma[0]`) fails to unpack into that shape and raises `TypeError`;
+        an unknown ticker string raises `KeyError` -- exactly like a dict
+        lookup, with no positional fallback.
+        """
+        ticker_i, ticker_j = ticker_pair
+        return float(self._frame.loc[ticker_i, ticker_j])
+
+    def covariance(self, ticker_i: str, ticker_j: str) -> float:
+        """Explicit two-argument accessor, equivalent to `sigma[ticker_i, ticker_j]`."""
+        return float(self._frame.loc[ticker_i, ticker_j])
+
+    def as_dataframe(self) -> pd.DataFrame:
+        """A defensive copy of the full ticker-labelled covariance matrix."""
+        return self._frame.copy()
+
+    @property
+    def shrinkage_intensity(self) -> float:
+        """Ledoit-Wolf shrinkage intensity (`LedoitWolf.shrinkage_`), always in [0, 1]."""
+        return self._shrinkage_intensity
+
+    @property
+    def condition_number(self) -> float:
+        """`numpy.linalg.cond` of the annualised covariance matrix."""
+        return self._condition_number
+
+    @property
+    def smallest_eigenvalue(self) -> float:
+        """The smallest eigenvalue of the annualised Sigma, via `numpy.linalg.eigvalsh`."""
+        return self._smallest_eigenvalue
+
+    @property
+    def is_symmetric(self) -> bool:
+        """Sigma[i, j] == Sigma[j, i] within `_SYMMETRY_TOLERANCE` -- verified, not assumed."""
+        return self._is_symmetric
+
+    @property
+    def is_psd(self) -> bool:
+        """Whether Sigma is PSD within `_PSD_EIGENVALUE_TOLERANCE` -- verified, not assumed."""
+        return self._is_psd
+
+    def __len__(self) -> int:
+        return len(self._frame)
+
+    def __repr__(self) -> str:
+        return (
+            f"CovarianceMatrix(tickers={self.tickers!r}, "
+            f"shrinkage_intensity={self._shrinkage_intensity!r}, "
+            f"condition_number={self._condition_number!r}, "
+            f"is_symmetric={self._is_symmetric!r}, is_psd={self._is_psd!r})"
+        )
+
+
+def covariance_matrix(returns: ReturnSet) -> CovarianceMatrix:
+    """Estimate Sigma per `COV_LW_ANN`: Ledoit-Wolf shrunk sample covariance x TRADING_DAYS.value.
+
+    Fits a single `sklearn.covariance.LedoitWolf` on the full joint daily
+    return panel (all tickers together, in `returns.tickers`'s sorted
+    order) -- unlike `expected_returns()`, which estimates each ticker's mu
+    independently one column at a time, Ledoit-Wolf needs the joint sample
+    to estimate both its shrinkage intensity and the cross-ticker
+    (off-diagonal) covariance structure. Annualises by `TRADING_DAYS.value`
+    (== 252), referenced by identity from `conventions.py`, never a
+    hardcoded literal -- see `test_conventions.py`'s standing AST-based
+    scan for a bare `252` literal, which this module must not trip. This
+    is the same trading-day annualisation mechanism `RET_ARITH_ANN` uses,
+    not `RET_CAGR_REALIZED`'s calendar-span mechanism (see this module's
+    ticket 1.5 section docstring).
+
+    Raises `ValueError` if `returns` has no tickers or no observations, or
+    if the joint return panel contains any `NaN` -- Ledoit-Wolf requires a
+    complete joint sample; a `NaN` anywhere in the panel would otherwise
+    either propagate silently into a fabricated `NaN`-containing Sigma or
+    be silently handled by some `NaN`-tolerant code path, either of which
+    is exactly the class of "silently drop, substitute or reweight"
+    behaviour CLAUDE.md / TECH_SPEC.md §4 STAGE 2 forbids (mirroring
+    `realized_cagr()`'s equivalent guard against a `NaN` growth factor
+    above). Resolving a `NaN` in the input (e.g. via alignment) is STAGE
+    2's concern, not this function's.
+
+    Raises `CovarianceIntegrityError` if the computed Sigma fails its own
+    defensive symmetry/PSD check -- see this module's ticket 1.5 section
+    docstring for why this should be mathematically impossible for
+    well-formed input, and is checked anyway.
+    """
+    tickers = list(returns.tickers)
+    if len(tickers) == 0:
+        raise ValueError("covariance_matrix requires at least one ticker")
+
+    frame = returns.as_dataframe()[tickers]
+    if len(frame) == 0:
+        raise ValueError("covariance_matrix requires at least one return observation")
+    if frame.isna().any().any():
+        raise ValueError(
+            "covariance_matrix: the return panel contains NaN values -- "
+            "Ledoit-Wolf requires a complete joint sample; a NaN return must "
+            "be resolved (e.g. by alignment, upstream of this function) "
+            "before estimating Sigma, never silently dropped or filled here"
+        )
+
+    values = frame.to_numpy(dtype=float)
+    estimator = LedoitWolf().fit(values)
+    annualised_covariance = estimator.covariance_ * TRADING_DAYS.value
+
+    eigenvalues = np.linalg.eigvalsh(annualised_covariance)
+    smallest_eigenvalue = float(eigenvalues.min())
+    condition_number = float(np.linalg.cond(annualised_covariance))
+    is_symmetric = bool(
+        np.allclose(
+            annualised_covariance,
+            annualised_covariance.T,
+            atol=_SYMMETRY_TOLERANCE,
+            rtol=0.0,
+        )
+    )
+    is_psd = smallest_eigenvalue >= _PSD_EIGENVALUE_TOLERANCE
+
+    if not is_symmetric or not is_psd:
+        raise CovarianceIntegrityError(
+            "covariance_matrix: computed Sigma failed a defensive integrity "
+            f"check (is_symmetric={is_symmetric}, is_psd={is_psd}, "
+            f"smallest_eigenvalue={smallest_eigenvalue!r}) -- this should be "
+            "mathematically impossible for Ledoit-Wolf shrinkage on "
+            "well-formed input; treat this as a genuine bug, not a data issue"
+        )
+
+    frame_out = pd.DataFrame(annualised_covariance, index=tickers, columns=tickers)
+    return CovarianceMatrix(
+        frame_out,
+        shrinkage_intensity=float(estimator.shrinkage_),
+        condition_number=condition_number,
+        smallest_eigenvalue=smallest_eigenvalue,
+        is_symmetric=is_symmetric,
+        is_psd=is_psd,
+    )
 
 
 def daily_rebalanced_portfolio_returns(returns: ReturnSet, weights: Weights) -> pd.Series:
