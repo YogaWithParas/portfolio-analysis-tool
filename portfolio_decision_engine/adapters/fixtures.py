@@ -18,6 +18,14 @@ downstream that is injected with a `FixtureProvider` can either.
 `adapters/` is the correct home for this (impure, file-I/O-performing
 layer, per TECH_SPEC.md §3.1) — `domain/` never touches disk.
 
+Ticket 2.3 addition: `get_price_history` now returns a
+`PriceHistoryResult` (`domain/market_data.py`) bundling the panel with a
+populated `DataProvenance`, not a bare `pandas.DataFrame` — a necessary
+consequence of ticket 2.3 extending the shared `PriceProvider` port's
+contract so `YFinanceProvider` can also hand back provenance; see
+`get_price_history`'s own docstring below for exactly what this
+adapter's `DataProvenance` contains.
+
 --- The committed panel: what it is, stated plainly ------------------------
 
 The default panel this class reads,
@@ -63,7 +71,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from portfolio_decision_engine.domain.market_data import PriceProvider
+from portfolio_decision_engine.domain.conventions import PRICE_ADJ
+from portfolio_decision_engine.domain.market_data import (
+    DataProvenance,
+    PriceHistoryResult,
+    PriceProvider,
+)
 
 # The committed synthetic panel this adapter reads by default.
 # `Path(__file__).resolve().parent.parent` is `portfolio_decision_engine/`
@@ -133,7 +146,7 @@ class FixtureProvider(PriceProvider):
         tickers: Iterable[str],
         as_of: date,
         lookback: timedelta,
-    ) -> pd.DataFrame:
+    ) -> PriceHistoryResult:
         """Return the frozen panel's adjusted close prices, windowed to `[as_of - lookback, as_of]`.
 
         `tickers`: the tickers to retrieve. Every requested ticker not
@@ -156,6 +169,19 @@ class FixtureProvider(PriceProvider):
         against a requested lookback window is STAGE 2 VALIDATE's own,
         later responsibility (see this module's docstring), not this
         port implementation's.
+
+        Returns a `PriceHistoryResult` (`domain/market_data.py`, ticket
+        2.3) bundling the windowed panel above with a `DataProvenance`
+        describing it: `provider_name="FixtureProvider"`,
+        `adjustment_convention` is `PRICE_ADJ` referenced by identity
+        (`domain/conventions.py`), `as_of`/`lookback` are exactly the
+        values requested, and `aligned_start`/`aligned_end` are the
+        first and last dates genuinely present in the windowed panel
+        (`None`/`None` when the window is empty). Operational
+        provenance fields (retrieval timestamp, cache hit/miss, cache
+        age) are left at their `DataProvenance` "not yet cached"
+        defaults — this adapter reads a committed file directly on
+        every call and implements no cache (ticket 2.4's job).
         """
         requested_tickers = list(tickers)
         available = set(self._panel.columns)
@@ -172,5 +198,18 @@ class FixtureProvider(PriceProvider):
         start_ts = pd.Timestamp(as_of - lookback)
         window_mask = (self._panel.index >= start_ts) & (self._panel.index <= as_of_ts)
 
-        windowed = self._panel.loc[window_mask, requested_tickers]
-        return windowed.copy()
+        windowed = self._panel.loc[window_mask, requested_tickers].copy()
+
+        aligned_start = windowed.index.min().date() if len(windowed) else None
+        aligned_end = windowed.index.max().date() if len(windowed) else None
+
+        provenance = DataProvenance(
+            provider_name="FixtureProvider",
+            adjustment_convention=PRICE_ADJ,
+            as_of=as_of,
+            lookback=lookback,
+            aligned_start=aligned_start,
+            aligned_end=aligned_end,
+        )
+
+        return PriceHistoryResult(panel=windowed, provenance=provenance)

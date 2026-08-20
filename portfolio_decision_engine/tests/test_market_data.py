@@ -19,6 +19,14 @@ implement it." This module tests:
    `test_import_boundary.py` (ticket 0.5, AC-10), which covers every
    file under `domain/` including this new one with no changes needed
    to that test.
+
+Ticket 2.3 addition: `get_price_history` now returns a
+`PriceHistoryResult` (panel + `DataProvenance`), not a bare
+`pandas.DataFrame` -- see `domain/market_data.py`'s own docstring for
+why. `_StubPriceProvider` below and the tests exercising it are updated
+to the new return shape as the necessary, minimal consequence of that
+port-level contract change; none of the assertions about the panel
+itself (shape, column order, values) were weakened.
 """
 
 from __future__ import annotations
@@ -32,7 +40,12 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from portfolio_decision_engine.domain.market_data import PriceProvider
+from portfolio_decision_engine.domain.conventions import PRICE_ADJ
+from portfolio_decision_engine.domain.market_data import (
+    DataProvenance,
+    PriceHistoryResult,
+    PriceProvider,
+)
 
 MARKET_DATA_MODULE_PATH = Path(inspect.getfile(PriceProvider))
 
@@ -73,10 +86,18 @@ class _StubPriceProvider(PriceProvider):
         tickers: Iterable[str],
         as_of: date,
         lookback: timedelta,
-    ) -> pd.DataFrame:
-        del lookback  # unused by this minimal stub
+    ) -> PriceHistoryResult:
         index = pd.date_range(end=as_of, periods=3, freq="B")
-        return pd.DataFrame({ticker: [100.0, 101.0, 102.5] for ticker in tickers}, index=index)
+        panel = pd.DataFrame({ticker: [100.0, 101.0, 102.5] for ticker in tickers}, index=index)
+        provenance = DataProvenance(
+            provider_name="_StubPriceProvider",
+            adjustment_convention=PRICE_ADJ,
+            as_of=as_of,
+            lookback=lookback,
+            aligned_start=index.min().date() if len(index) else None,
+            aligned_end=index.max().date() if len(index) else None,
+        )
+        return PriceHistoryResult(panel=panel, provenance=provenance)
 
 
 def test_a_minimal_concrete_subclass_can_be_instantiated() -> None:
@@ -98,16 +119,35 @@ def test_the_concrete_subclass_returns_a_ticker_labelled_price_panel_shaped_for_
     """
     provider = _StubPriceProvider()
 
-    panel = provider.get_price_history(
+    result = provider.get_price_history(
         tickers=["AAPL", "MSFT"],
         as_of=date(2024, 1, 31),
         lookback=timedelta(days=5),
     )
 
+    assert isinstance(result, PriceHistoryResult)
+    panel = result.panel
     assert isinstance(panel, pd.DataFrame)
     assert isinstance(panel.index, pd.DatetimeIndex)
     assert list(panel.columns) == ["AAPL", "MSFT"]
     assert len(panel) == 3
+
+
+def test_the_concrete_subclass_returns_a_populated_data_provenance() -> None:
+    """`.provenance` carries the requested as-of/lookback and `PRICE_ADJ` by identity."""
+    provider = _StubPriceProvider()
+
+    result = provider.get_price_history(
+        tickers=["AAPL", "MSFT"],
+        as_of=date(2024, 1, 31),
+        lookback=timedelta(days=5),
+    )
+
+    assert isinstance(result.provenance, DataProvenance)
+    assert result.provenance.provider_name == "_StubPriceProvider"
+    assert result.provenance.adjustment_convention is PRICE_ADJ
+    assert result.provenance.as_of == date(2024, 1, 31)
+    assert result.provenance.lookback == timedelta(days=5)
 
 
 def test_market_data_module_imports_no_banned_market_data_or_web_framework_library() -> None:

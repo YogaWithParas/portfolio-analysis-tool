@@ -48,10 +48,11 @@ provenance; record each security's first available observation,
 inception relative to the requested lookback, observation count and
 coverage ratio; run every registered data-quality check; align to the
 common date index; compute the aggregate gate status." Only the first
-clause -- retrieving adjusted price history -- is this port's
-responsibility. Provenance capture, inception/coverage reporting,
+two clauses -- retrieving adjusted price history and capturing
+provenance -- are this port's responsibility (see ticket 2.3's addition
+of `DataProvenance` below). Per-ticker inception/coverage reporting,
 data-quality checks, alignment to a common date index and the aggregate
-gate status are STAGE 2's own logic, to be built in later tickets
+gate status remain STAGE 2's own logic, to be built in later tickets
 (2.4+) on top of what this port supplies; they are explicitly deferred,
 not modelled here as extra return values or extra methods. This keeps
 the port minimal and keeps a future adapter's job simple: hand back
@@ -59,20 +60,134 @@ whatever raw (but adjusted-close, per `PRICE_ADJ`) price history it has
 for the requested tickers, as-of date and lookback window, in the
 ticker-labelled panel shape `domain/analytics.py`'s functions (tickets
 1.3+) already consume -- a `pandas.DataFrame` indexed by date, one
-column per ticker.
+column per ticker -- plus the provenance of how that panel was obtained.
+
+--- Ticket 2.3 addition: `DataProvenance` and the port's return shape ---
+
+Ticket 2.1's original `get_price_history` returned only the price
+panel. Ticket 2.3 ("`YFinanceProvider` — adjusted prices, provenance
+captured, no silent behaviour") has an acceptance criterion of
+"Returns a panel plus a populated `DataProvenance`" that the original,
+panel-only contract has no way to satisfy — a concrete adapter cannot
+hand back provenance through a return type that has no slot for it.
+This is resolved here, at the port level, the same way ticket 1.4
+extended `domain/analytics.py`'s contract when its own acceptance
+criterion needed a return value the original signature did not have:
+`get_price_history` now returns a `PriceHistoryResult`, a small frozen
+dataclass bundling the panel together with a `DataProvenance` value
+describing how it was produced. `PriceHistoryResult` was chosen over a
+bare two-tuple so callers access `.panel` / `.provenance` by name
+(clearer than `result[0]` / `result[1]`, and immune to accidental
+transposition) and over `NamedTuple` for consistency with every other
+domain value type in this codebase (`Convention`, `ExpectedReturns`,
+`CovarianceMatrix`), which are all `@dataclass(frozen=True)`, not
+`NamedTuple`.
+
+Because this changes a shared port's abstract contract, both existing
+concrete implementations must follow: `FixtureProvider`
+(`adapters/fixtures.py`, ticket 2.2) is updated in the same commit as
+this ticket to return a `PriceHistoryResult` too, populating its own
+`DataProvenance` (provider name `"FixtureProvider"`); `YFinanceProvider`
+(`adapters/market_data.py`, ticket 2.3 itself) is the new, second
+concrete implementation.
+
+`DataProvenance` carries exactly the *semantic* provenance fields
+TECH_SPEC.md §6.2/§6.6 name -- "provider name, adjustment convention,
+as-of, requested lookback, aligned window" -- populated for real by
+every concrete adapter. The *operational* fields TECH_SPEC.md §6.6 also
+names alongside them -- "retrieval timestamp, cache hit/miss, cache
+age" -- depend on the cache this port does not yet have (ticket 2.4);
+they are declared here (so `DataProvenance`'s shape does not need to
+change again once caching lands) but left at documented, honestly-
+labelled "not yet cached" defaults (`None`) by every adapter built so
+far, rather than fabricated or omitted. Ticket 2.4 is expected to
+populate them for real once a cache exists to report on.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
-from datetime import date, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
+from portfolio_decision_engine.domain.conventions import PRICE_ADJ, Convention
+
+
+@dataclass(frozen=True)
+class DataProvenance:
+    """Where a price panel came from, per TECH_SPEC.md §6.2/§6.6.
+
+    Semantic fields (populated for real by every concrete adapter,
+    per this module's docstring above):
+
+    - `provider_name`: identifies which concrete adapter produced the
+      panel (e.g. `"YFinanceProvider"`, `"FixtureProvider"`) -- a plain
+      string, not a class reference, so it survives serialisation into
+      a run record (TECH_SPEC.md §6.6's `provenance:` block) unchanged.
+    - `adjustment_convention`: the `Convention` this panel's prices are
+      stated in, referenced by identity from `domain/conventions.py`
+      (`PRICE_ADJ`) -- never restated as a string, per TECH_SPEC.md §2.
+    - `as_of` / `lookback`: the exact request this provenance describes
+      -- the as-of date and lookback window the caller asked for, not
+      derived or re-computed here.
+    - `aligned_start` / `aligned_end`: the first and last date actually
+      present in the panel this provenance accompanies (i.e. the
+      *returned* window, which may be narrower than `[as_of - lookback,
+      as_of]` if the underlying history does not cover the full
+      request -- e.g. a recently-listed ticker). `None` for both when
+      the returned panel is empty.
+
+    Operational fields (TECH_SPEC.md §6.6's "operational (retrieval
+    timestamp, cache hit/miss, cache age)"): declared here so this
+    dataclass's shape is stable across ticket 2.4 (caching), but left at
+    an honestly-labelled "not yet cached" default of `None` by every
+    adapter built so far (tickets 2.2/2.3) -- there is no cache yet for
+    them to report on truthfully. Ticket 2.4 is expected to populate
+    them for real.
+    """
+
+    provider_name: str
+    adjustment_convention: Convention
+    as_of: date
+    lookback: timedelta
+    aligned_start: date | None
+    aligned_end: date | None
+    retrieval_timestamp: datetime | None = None
+    cache_hit: bool | None = None
+    cache_age: timedelta | None = None
+
+    def __post_init__(self) -> None:
+        if self.adjustment_convention is not PRICE_ADJ:
+            raise ValueError(
+                "DataProvenance.adjustment_convention must be "
+                "domain.conventions.PRICE_ADJ, referenced by identity -- "
+                f"got {self.adjustment_convention!r}"
+            )
+
+
+@dataclass(frozen=True)
+class PriceHistoryResult:
+    """Bundles a price panel together with the `DataProvenance` describing it.
+
+    `panel`: the ticker-labelled price panel itself -- see
+    `PriceProvider.get_price_history`'s docstring for its exact shape.
+    `provenance`: a populated `DataProvenance` describing how `panel`
+    was obtained.
+
+    Field access by name (`result.panel`, `result.provenance`) rather
+    than position -- see this module's docstring for why this was
+    chosen over a bare two-tuple or `NamedTuple`.
+    """
+
+    panel: pd.DataFrame
+    provenance: DataProvenance
+
 
 class PriceProvider(ABC):
-    """Port: supplies split- and dividend-adjusted close price history.
+    """Port: supplies split- and dividend-adjusted close price history plus provenance.
 
     Declared here, in `domain/`, per TECH_SPEC.md §3.2 -- the domain
     declares what it needs; adapters (`YFinanceProvider`,
@@ -89,8 +204,8 @@ class PriceProvider(ABC):
         tickers: Iterable[str],
         as_of: date,
         lookback: timedelta,
-    ) -> pd.DataFrame:
-        """Return adjusted close prices for `tickers` up to `as_of`.
+    ) -> PriceHistoryResult:
+        """Return adjusted close prices for `tickers` up to `as_of`, plus provenance.
 
         `tickers` is the set of tickers to retrieve. `as_of` is the
         explicit as-of date the history is requested relative to --
@@ -99,19 +214,33 @@ class PriceProvider(ABC):
         mid-run"). `lookback` is the requested lookback window, as a
         `timedelta` measured back from `as_of`.
 
-        Returns a ticker-labelled price panel: a `pandas.DataFrame`
-        indexed by date (a `pandas.DatetimeIndex`), one column per
-        requested ticker, values being split- and dividend-adjusted
-        close prices per `PRICE_ADJ` (`domain/conventions.py`). This is
-        exactly the shape `domain/analytics.py`'s functions (e.g.
-        `daily_simple_returns`) already consume, so a future adapter's
-        output flows directly into them without reshaping.
+        Returns a `PriceHistoryResult` bundling:
 
-        Provenance capture, per-ticker inception/coverage reporting,
-        data-quality checks, alignment to a common date index and the
-        aggregate gate status are explicitly out of scope for this
-        method -- see this module's docstring. A concrete adapter may
-        return a raw, unaligned panel (e.g. containing gaps or a
-        shorter history for a recently-listed ticker); reconciling that
-        is STAGE 2 VALIDATE's own later responsibility, not this port's.
+        - `.panel`: a ticker-labelled price panel -- a `pandas.DataFrame`
+          indexed by date (a `pandas.DatetimeIndex`), one column per
+          requested ticker, values being split- and dividend-adjusted
+          close prices per `PRICE_ADJ` (`domain/conventions.py`). This is
+          exactly the shape `domain/analytics.py`'s functions (e.g.
+          `daily_simple_returns`) already consume, so a future adapter's
+          output flows directly into them without reshaping.
+        - `.provenance`: a populated `DataProvenance` (this module)
+          describing which provider produced the panel, under which
+          adjustment convention, for which requested as-of/lookback, and
+          the aligned window actually returned.
+
+        Per-ticker inception/coverage reporting, data-quality checks,
+        alignment to a common date index and the aggregate gate status
+        are explicitly out of scope for this method -- see this module's
+        docstring. A concrete adapter may return a raw, unaligned panel
+        (e.g. containing gaps or a shorter history for a recently-listed
+        ticker); reconciling that is STAGE 2 VALIDATE's own later
+        responsibility, not this port's.
+
+        A ticker this adapter cannot resolve/fetch data for must never
+        be silently dropped from `.panel` -- a concrete adapter must
+        raise a clear, typed exception instead (see
+        `adapters/fixtures.py`'s `UnknownFixtureTickerError` and
+        `adapters/market_data.py`'s `UnresolvableTickerError` for the
+        two adapters built so far). This port makes no promise about
+        *which* exception type; each adapter documents its own.
         """

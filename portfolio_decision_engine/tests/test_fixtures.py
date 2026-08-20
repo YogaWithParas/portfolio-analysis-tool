@@ -44,7 +44,10 @@ from portfolio_decision_engine.adapters.fixtures import (
     FixtureProvider,
     UnknownFixtureTickerError,
 )
-from portfolio_decision_engine.domain.market_data import PriceProvider
+from portfolio_decision_engine.domain.market_data import (
+    PriceHistoryResult,
+    PriceProvider,
+)
 
 FIXTURES_MODULE_PATH = Path(inspect.getfile(FixtureProvider))
 GENERATOR_SCRIPT_PATH = (
@@ -113,12 +116,14 @@ def test_module_imports_no_network_capable_library(source_path: Path) -> None:
 def test_get_price_history_returns_a_ticker_labelled_datetime_indexed_panel() -> None:
     provider = FixtureProvider()
 
-    panel = provider.get_price_history(
+    result = provider.get_price_history(
         tickers=["SYNA", "SYNI"],
         as_of=date(2022, 12, 30),
         lookback=timedelta(days=3650),
     )
 
+    assert isinstance(result, PriceHistoryResult)
+    panel = result.panel
     assert isinstance(panel, pd.DataFrame)
     assert isinstance(panel.index, pd.DatetimeIndex)
     assert list(panel.columns) == ["SYNA", "SYNI"]
@@ -133,7 +138,7 @@ def test_get_price_history_preserves_the_caller_supplied_ticker_order_not_sorted
         tickers=["SYNI", "SYNA"],
         as_of=date(2020, 1, 2),
         lookback=timedelta(0),
-    )
+    ).panel
 
     assert list(panel.columns) == ["SYNI", "SYNA"]
 
@@ -151,7 +156,7 @@ def test_get_price_history_values_match_the_committed_csv_exactly_for_the_first_
         tickers=["SYNA", "SYNI"],
         as_of=date(2020, 1, 2),
         lookback=timedelta(0),
-    )
+    ).panel
 
     assert len(panel) == 1
     assert panel.iloc[0]["SYNA"] == pytest.approx(100.0)
@@ -169,7 +174,7 @@ def test_get_price_history_values_match_a_direct_pandas_read_of_the_committed_cs
         tickers=list(ALL_TICKERS),
         as_of=date(2022, 12, 30),
         lookback=timedelta(days=10000),
-    )
+    ).panel
 
     pdt.assert_frame_equal(panel, raw[list(ALL_TICKERS)], check_exact=True)
 
@@ -185,7 +190,7 @@ def test_get_price_history_window_is_inclusive_of_both_as_of_and_as_of_minus_loo
         tickers=["SYNA"],
         as_of=date(2020, 1, 10),
         lookback=timedelta(days=7),
-    )
+    ).panel
 
     expected_dates = pd.to_datetime(
         ["2020-01-03", "2020-01-06", "2020-01-07", "2020-01-08", "2020-01-09", "2020-01-10"]
@@ -201,7 +206,7 @@ def test_get_price_history_returns_empty_panel_for_a_window_before_the_committed
         tickers=["SYNA"],
         as_of=date(2019, 1, 1),
         lookback=timedelta(days=1),
-    )
+    ).panel
 
     assert len(panel) == 0
     assert list(panel.columns) == ["SYNA"]
