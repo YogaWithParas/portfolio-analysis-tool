@@ -68,7 +68,6 @@ omit = [
     "portfolio_decision_engine/domain/comparison.py",
     "portfolio_decision_engine/domain/explanation.py",
     "portfolio_decision_engine/pipeline/stages.py",
-    "portfolio_decision_engine/pipeline/runner.py",
     "portfolio_decision_engine/pipeline/identity.py",
     "portfolio_decision_engine/adapters/clock.py",
     "portfolio_decision_engine/tests/*",
