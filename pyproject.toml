@@ -69,7 +69,6 @@ omit = [
     "portfolio_decision_engine/domain/optimizer.py",
     "portfolio_decision_engine/domain/comparison.py",
     "portfolio_decision_engine/domain/explanation.py",
-    "portfolio_decision_engine/domain/quality.py",
     "portfolio_decision_engine/pipeline/stages.py",
     "portfolio_decision_engine/pipeline/runner.py",
     "portfolio_decision_engine/pipeline/context.py",

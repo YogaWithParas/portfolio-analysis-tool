@@ -1,3 +1,676 @@
-# placeholder — implemented in a later ticket
-#
-# TECH_SPEC.md §3.1: "Data-quality check registry".
+"""Data-quality check registry -- TECH_SPEC.md §4 STAGE 2 VALIDATE.
+
+BUILD_BACKLOG.md ticket 2.5 -- "Data-quality check registry: every check
+from TECH_SPEC.md §4 STAGE 2, each returning id, status, measured value,
+threshold, affected tickers." Acceptance criterion: "Each check has its
+own test with a fixture that trips it."
+
+TECH_SPEC.md §9's governing principle: "fail loudly, never degrade
+silently into plausible wrong output." This module turns raw price-panel
+anomalies into explicit, individually-attributable PASS/WARN/FAIL
+signals -- never a silently-passed-through bad number.
+
+--- Scope: this ticket is a deliberate SUBSET of STAGE 2's full table ----
+
+TECH_SPEC.md §4 STAGE 2's FAILURE CONDITION table lists twelve distinct
+conditions (7 FAIL + 6 WARN). BUILD_BACKLOG.md splits that table across
+five tickets. This ticket (2.5) owns the registry *mechanism* plus
+exactly six of the twelve checks:
+
+FAIL (status is only ever PASS or FAIL -- no WARN state):
+  1. `check_no_non_positive_prices`     -- any price <= 0.
+  2. `check_no_excessive_consecutive_gap_run` -- a run of missing
+     observations, within one ticker's own series, longer than
+     `max_gap_days`.
+  3. `check_no_excessive_stale_price_run` -- a run of identically
+     repeated prices, within one ticker's own series, longer than
+     `max_stale_days`.
+
+WARN (status is only ever PASS or WARN -- no FAIL state, in this
+ticket's scope; see `check_missing_observations_within_tolerance`'s own
+docstring for the one place this needs a documented caveat):
+  4. `check_missing_observations_within_tolerance` -- NaN/gap count as a
+     fraction of a ticker's own observations in the panel, at or above
+     `warn_missing_pct`.
+  5. `check_no_excessive_daily_return_outlier` -- a single day's simple
+     return more than `outlier_sigma` standard deviations from that
+     ticker's own mean daily return.
+  6. `check_cache_not_stale` -- `DataProvenance.cache_age` (ticket 2.4's
+     `CachingPriceProvider`) older than `cache_max_age`. This is the
+     first consumer of `cache_hit`/`cache_age`, closing the open thread
+     ticket 2.4's reviewer flagged (`IMPLEMENTATION_STATE.md` Known Item
+     7).
+
+Explicitly NOT this ticket's job (each has its own later, named ticket
+per BUILD_BACKLOG.md, or is already structurally enforced upstream):
+
+  - "any ticker unresolvable with the provider" -- NOT re-checked here.
+    Both concrete `PriceProvider` adapters built so far
+    (`adapters/fixtures.py`'s `UnknownFixtureTickerError`,
+    `adapters/market_data.py`'s `UnresolvableTickerError`) raise before
+    ever returning a `PriceHistoryResult` -- an unresolvable ticker can
+    structurally never reach this registry's `panel` argument at all.
+    There is nothing for a check here to detect.
+  - Coverage ratio vs. `fail_coverage_ratio`/`warn_coverage_ratio`,
+    observation count vs. `min_observations_per_asset`, and
+    inception-vs-lookback reporting -- ticket 2.8 ("Coverage-threshold
+    decision logic") and ticket 2.7 (`HistoryCoverageReport`).
+  - Aligned common window shorter than `min_common_observations`, and
+    aligned window materially shorter than the requested lookback --
+    ticket 2.9 ("Date alignment").
+  - THE INVARIANT's own dedicated parametrised test (never silently
+    drop/substitute/reweight an asset) -- ticket 2.6. This module's own
+    checks are structurally compatible with that future test: no check
+    below ever drops a ticker from `CheckResult.affected_tickers`
+    silently -- every ticker considered by a check is either named in
+    `affected_tickers` (if it tripped the check) or has its own entry in
+    `measured_value` (if it did not), so nothing about a ticker's
+    standing under a check is ever left unstated.
+
+--- Design: thresholds are named, injectable, not yet YAML-loaded ------
+
+TECH_SPEC.md §8 names `config/thresholds.yaml` as the eventual home for
+every data-quality threshold, but no ticket before this one builds a
+YAML config loader (`config/` is still an empty `.gitkeep`). Mirroring
+`domain/conventions.py` (ticket 1.1: named Python values, not bare
+literals, not yet YAML-loaded) and `adapters/cache.py` (ticket 2.4: an
+injectable clock, not yet routed through the still-placeholder
+`adapters/clock.py`), thresholds live here as a small, frozen,
+documented `QualityThresholds` dataclass with sensible defaults,
+constructible with arbitrary values so tests can trip a check without
+needing a real config file. Building the YAML loader itself is future,
+out-of-scope work.
+
+--- Design: why `CheckStatus` is introduced here, for the first time ---
+
+No `Status`-shaped type exists anywhere else in this codebase yet to
+reuse. `CheckStatus` is an `enum.IntEnum` (not a bare `str`/`int`) so
+`PASS < WARN < FAIL` is a genuine, correct ordering usable directly by
+`DataQualityReport.worst_status` (`max(...)` over a collection of
+`CheckStatus` values), while still being a named, typed value rather
+than a magic 0/1/2 sprinkled through calling code.
+
+--- Design: `CheckResult.measured_value`'s shape -------------------------
+
+Every check below evaluates its condition independently per ticker
+(check 6, cache staleness, is the one whole-request exception -- see its
+own docstring). `measured_value` is therefore a `Mapping[str, float]`
+keyed by ticker string, holding *every* ticker's own measured statistic
+-- not only the ones that tripped the check. `affected_tickers` is the
+(sorted, deduplicated) subset of those keys whose value crossed the
+check's threshold. This gives both: (a) full transparency -- a reader
+can see how close a passing ticker came to the threshold, not just
+whether it passed -- and (b) the "never silently drop a ticker" property
+`affected_tickers` alone must satisfy per this project's standing
+invariant (CLAUDE.md; TECH_SPEC.md §4 STAGE 2) -- a ticker that trips a
+check is always named there, never merely implied by an aggregate count.
+
+TECH_SPEC.md §4 STAGE 2 OUTPUT: "one `CheckResult` per check" -- i.e.
+exactly six results for a full run of this registry, not six-per-ticker.
+`run_registered_checks` returns a `DataQualityReport` of exactly six
+`CheckResult`s, always, regardless of how many (if any) tickers tripped
+each one -- a PASS-ing check's `CheckResult` never vanishes from the
+report; it is simply a `CheckResult` with `status=PASS` and an empty
+`affected_tickers`.
+
+--- Design: input shape --------------------------------------------------
+
+Each check operates on exactly what STAGE 2 has available at this point
+in the pipeline: the raw, not-yet-aligned ticker-labelled price panel
+(`pandas.DataFrame`, one column per ticker, as returned in a
+`PriceHistoryResult.panel`) -- never a `PriceSet`/`HistoryCoverageReport`
+(STAGE 2's own later outputs, tickets 2.7-2.9). `check_cache_not_stale`
+additionally takes the accompanying `DataProvenance`, whose
+`cache_hit`/`cache_age` fields may legitimately be `None` (a provider
+never wrapped in `CachingPriceProvider`) -- that is not itself a defect,
+it just means there is nothing to check, and this check reports `PASS`
+with an empty `measured_value` in that case, never fabricating a
+staleness figure.
+
+--- Design: "gap"/"stale" runs are measured in panel rows, not calendar
+    days -----------------------------------------------------------------
+
+`max_gap_days` and `max_stale_days` are compared against the length of
+a run of consecutive rows (observations) within one ticker's own column
+of the already-provided panel, not a literal calendar-day span. The
+panel's row index is the provider's own observation grid (typically
+trading days); reconciling that grid against literal calendar time is
+STAGE 2's date-alignment concern (ticket 2.9), not this module's. This
+is a documented simplification, consistent for every ticker evaluated
+against the same panel.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import timedelta
+from enum import IntEnum
+
+import pandas as pd
+
+from portfolio_decision_engine.domain.market_data import DataProvenance
+
+# --- Check ids -- defined once, referenced everywhere, per this
+# project's `conventions.py`-established "define once, reference by
+# identity" discipline (TECH_SPEC.md §2's own opening line, applied here
+# to check identifiers rather than financial conventions).
+CHECK_NO_NON_POSITIVE_PRICES = "no_non_positive_prices"
+CHECK_NO_EXCESSIVE_GAP_RUN = "no_excessive_consecutive_gap_run"
+CHECK_NO_EXCESSIVE_STALE_RUN = "no_excessive_stale_price_run"
+CHECK_MISSING_OBSERVATIONS_WITHIN_TOLERANCE = "missing_observations_within_tolerance"
+CHECK_NO_EXCESSIVE_RETURN_OUTLIER = "no_excessive_daily_return_outlier"
+CHECK_CACHE_NOT_STALE = "cache_not_stale"
+
+REGISTERED_CHECK_IDS: tuple[str, ...] = (
+    CHECK_NO_NON_POSITIVE_PRICES,
+    CHECK_NO_EXCESSIVE_GAP_RUN,
+    CHECK_NO_EXCESSIVE_STALE_RUN,
+    CHECK_MISSING_OBSERVATIONS_WITHIN_TOLERANCE,
+    CHECK_NO_EXCESSIVE_RETURN_OUTLIER,
+    CHECK_CACHE_NOT_STALE,
+)
+
+
+class CheckStatus(IntEnum):
+    """PASS/WARN/FAIL, ordered by severity so `max(...)` finds the worst.
+
+    First introduced here -- see this module's docstring for why no
+    earlier ticket needed a status type. `IntEnum` (not a bare `str`)
+    gives a genuine, comparable severity ordering: `CheckStatus.PASS <
+    CheckStatus.WARN < CheckStatus.FAIL` holds by construction, which
+    `DataQualityReport.worst_status` relies on directly.
+    """
+
+    PASS = 0
+    WARN = 1
+    FAIL = 2
+
+
+@dataclass(frozen=True)
+class QualityThresholds:
+    """Named data-quality thresholds -- TECH_SPEC.md §4 STAGE 2 / §8.
+
+    Not yet loaded from `config/thresholds.yaml` (no YAML loader exists
+    in this repository yet -- see this module's docstring). Every field
+    below is named and documented, per TECH_SPEC.md §8's "no magic
+    numbers in code" -- a check function reads `thresholds.<field>`,
+    never a bare literal of its own.
+
+    Defaults are placeholder, documented values -- reasonable for a
+    daily-observation-frequency price panel, not derived from any
+    specific research finding, and explicitly superseded once a real
+    `config/thresholds.yaml` loader lands.
+
+    - `max_gap_days`: the longest run of consecutive missing
+      observations, within one ticker's own series, tolerated before
+      `check_no_excessive_consecutive_gap_run` FAILs. Default `5` --
+      roughly one trading week.
+    - `max_stale_days`: the longest run of consecutive, identically
+      repeated prices tolerated before `check_no_excessive_stale_price_run`
+      FAILs. Default `10` -- two trading weeks of a completely flat price
+      is treated as implausible for a liquid security.
+    - `warn_missing_pct`: the fraction of a ticker's own observations
+      that may be missing (NaN) before `check_missing_observations_within_tolerance`
+      WARNs. Default `0.02` (2%).
+    - `fail_missing_pct`: named per TECH_SPEC.md §4 STAGE 2's threshold
+      list ("warn_missing_pct and fail_missing_pct") as the WARN band's
+      upper bound. Default `0.10` (10%). Declared and carried here for
+      shape-stability and documentation purposes; see
+      `check_missing_observations_within_tolerance`'s own docstring for
+      the documented reason this ticket's check does not itself escalate
+      to FAIL at this threshold.
+    - `outlier_sigma`: the number of that ticker's own sample standard
+      deviations a single day's simple return may deviate from that
+      ticker's own mean daily return before
+      `check_no_excessive_daily_return_outlier` WARNs. Default `5.0`.
+    - `cache_max_age`: the longest a served cache entry
+      (`DataProvenance.cache_age`, ticket 2.4) may be before
+      `check_cache_not_stale` WARNs. Default `timedelta(hours=24)`.
+    """
+
+    max_gap_days: int = 5
+    max_stale_days: int = 10
+    warn_missing_pct: float = 0.02
+    fail_missing_pct: float = 0.10
+    outlier_sigma: float = 5.0
+    cache_max_age: timedelta = field(default_factory=lambda: timedelta(hours=24))
+
+    def __post_init__(self) -> None:
+        if self.max_gap_days <= 0:
+            raise ValueError(f"max_gap_days must be positive, got {self.max_gap_days!r}")
+        if self.max_stale_days <= 0:
+            raise ValueError(f"max_stale_days must be positive, got {self.max_stale_days!r}")
+        if not 0.0 <= self.warn_missing_pct <= self.fail_missing_pct <= 1.0:
+            raise ValueError(
+                "warn_missing_pct/fail_missing_pct must satisfy "
+                f"0 <= warn_missing_pct <= fail_missing_pct <= 1, got "
+                f"warn={self.warn_missing_pct!r}, fail={self.fail_missing_pct!r}"
+            )
+        if self.outlier_sigma <= 0.0:
+            raise ValueError(f"outlier_sigma must be positive, got {self.outlier_sigma!r}")
+        if self.cache_max_age <= timedelta(0):
+            raise ValueError(f"cache_max_age must be positive, got {self.cache_max_age!r}")
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """One data-quality check's outcome -- TECH_SPEC.md §4 STAGE 2 OUTPUT.
+
+    `check_id`: one of `REGISTERED_CHECK_IDS`, identifying which check
+    produced this result -- referenced by string id (never a bare index)
+    so a `DataQualityReport`'s results are self-describing.
+    `status`: `CheckStatus.PASS`/`WARN`/`FAIL`.
+    `measured_value`: `{ticker: measured statistic}` for every ticker
+    this check evaluated -- see this module's docstring for why this is
+    a full mapping, not only the offending tickers' values.
+    `threshold`: the single numeric threshold this check's status was
+    decided against (already resolved from `QualityThresholds` -- a
+    plain float, not a re-derivable reference).
+    `affected_tickers`: the sorted, deduplicated tuple of tickers whose
+    `measured_value` entry crossed `threshold` -- empty for a PASS.
+    Never omits a ticker that tripped the check.
+    """
+
+    check_id: str
+    status: CheckStatus
+    measured_value: Mapping[str, float]
+    threshold: float
+    affected_tickers: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if len(set(self.affected_tickers)) != len(self.affected_tickers):
+            raise ValueError(
+                f"CheckResult({self.check_id!r}).affected_tickers contains a "
+                f"duplicate: {self.affected_tickers!r}"
+            )
+        if tuple(sorted(self.affected_tickers)) != tuple(self.affected_tickers):
+            raise ValueError(
+                f"CheckResult({self.check_id!r}).affected_tickers must be sorted "
+                f"(TECH_SPEC.md §7 determinism convention), got "
+                f"{self.affected_tickers!r}"
+            )
+        if bool(self.affected_tickers) and self.status is CheckStatus.PASS:
+            raise ValueError(
+                f"CheckResult({self.check_id!r}) is PASS but names "
+                f"affected_tickers={self.affected_tickers!r} -- a PASS must "
+                "never carry an affected ticker"
+            )
+
+
+@dataclass(frozen=True)
+class DataQualityReport:
+    """Every registered check's outcome, bundled -- TECH_SPEC.md §4 STAGE 2 OUTPUT.
+
+    `results`: exactly `len(REGISTERED_CHECK_IDS)` `CheckResult`s for a
+    report produced by `run_registered_checks` -- one per check, always
+    present regardless of PASS/WARN/FAIL (see this module's docstring).
+    """
+
+    results: tuple[CheckResult, ...]
+
+    @property
+    def worst_status(self) -> CheckStatus:
+        """The single worst status across every check -- `PASS` if `results` is empty."""
+        if not self.results:
+            return CheckStatus.PASS
+        return max(result.status for result in self.results)
+
+    @property
+    def has_failed(self) -> bool:
+        """Whether any check produced `FAIL` -- the aggregate STAGE 2 gate signal."""
+        return any(result.status is CheckStatus.FAIL for result in self.results)
+
+    def non_passing(self) -> tuple[CheckResult, ...]:
+        """Every `CheckResult` whose status is not `PASS`, in registration order."""
+        return tuple(result for result in self.results if result.status is not CheckStatus.PASS)
+
+    def for_check(self, check_id: str) -> CheckResult:
+        """The single `CheckResult` for `check_id`. Raises `KeyError` if not present."""
+        for result in self.results:
+            if result.check_id == check_id:
+                return result
+        raise KeyError(f"no CheckResult for check_id={check_id!r} in this DataQualityReport")
+
+
+# --- Internal helpers: consecutive-run measurement -------------------------
+
+
+def _max_true_run(flags: Iterable[bool]) -> int:
+    """Length of the longest run of consecutive `True` values in `flags`."""
+    longest = 0
+    current = 0
+    for flag in flags:
+        if flag:
+            current += 1
+            longest = max(longest, current)
+        else:
+            current = 0
+    return longest
+
+
+def _max_equal_run(values: Iterable[float]) -> int:
+    """Length of the longest run of consecutive, identically-valued, non-NaN entries.
+
+    A `NaN` entry breaks any run in progress (it is neither equal nor
+    unequal to a genuine price -- it is simply not comparable) and does
+    not itself start a new run. Two adjacent non-`NaN` values are
+    compared with plain `==` -- a stale/duplicated observation is
+    expected to be bit-identical to the prior one, not merely close to
+    it (unlike genuine, independently-computed floating-point noise).
+    """
+    longest = 0
+    current = 0
+    previous: float | None = None
+    for value in values:
+        if pd.isna(value):
+            previous = None
+            current = 0
+            continue
+        if previous is not None and value == previous:
+            current += 1
+        else:
+            current = 1
+        longest = max(longest, current)
+        previous = value
+    return longest
+
+
+# --- The six registered checks ----------------------------------------------
+
+
+def check_no_non_positive_prices(panel: pd.DataFrame) -> CheckResult:
+    """FAIL if any ticker has a price observation <= 0.
+
+    TECH_SPEC.md §4 STAGE 2 FAILURE CONDITION: "any non-positive price."
+    A price of exactly `0` or negative is never a legitimate observation
+    for an adjusted close price. `NaN` (a missing observation, not a
+    non-positive one) is excluded from this count -- that is
+    `check_missing_observations_within_tolerance`'s and
+    `check_no_excessive_consecutive_gap_run`'s concern, not this one's.
+
+    `measured_value[ticker]` is the count of non-positive observations
+    for that ticker (`0.0` if none). `threshold` is `0.0` -- any count
+    above zero trips the check. `affected_tickers` names every ticker
+    with at least one non-positive observation.
+    """
+    measured: dict[str, float] = {}
+    affected: list[str] = []
+    for ticker in sorted(str(column) for column in panel.columns):
+        series = panel[ticker]
+        non_positive_count = float((series.dropna() <= 0).sum())
+        measured[ticker] = non_positive_count
+        if non_positive_count > 0:
+            affected.append(ticker)
+
+    status = CheckStatus.FAIL if affected else CheckStatus.PASS
+    return CheckResult(
+        check_id=CHECK_NO_NON_POSITIVE_PRICES,
+        status=status,
+        measured_value=measured,
+        threshold=0.0,
+        affected_tickers=tuple(sorted(affected)),
+    )
+
+
+def check_no_excessive_consecutive_gap_run(
+    panel: pd.DataFrame, thresholds: QualityThresholds
+) -> CheckResult:
+    """FAIL if any ticker has a run of missing observations longer than `max_gap_days`.
+
+    TECH_SPEC.md §4 STAGE 2 FAILURE CONDITION: "any consecutive-gap run
+    longer than `max_gap_days`." A "gap" is a `NaN` (missing) entry in
+    that ticker's own column; a "run" is measured in panel rows (see
+    this module's docstring for why rows, not literal calendar days).
+
+    `measured_value[ticker]` is that ticker's longest consecutive-gap
+    run length (`0.0` if it has no gaps at all). `threshold` is
+    `float(thresholds.max_gap_days)`. `affected_tickers` names every
+    ticker whose longest run exceeds that threshold.
+    """
+    measured: dict[str, float] = {}
+    affected: list[str] = []
+    for ticker in sorted(str(column) for column in panel.columns):
+        series = panel[ticker]
+        longest_gap = _max_true_run(bool(flag) for flag in series.isna())
+        measured[ticker] = float(longest_gap)
+        if longest_gap > thresholds.max_gap_days:
+            affected.append(ticker)
+
+    status = CheckStatus.FAIL if affected else CheckStatus.PASS
+    return CheckResult(
+        check_id=CHECK_NO_EXCESSIVE_GAP_RUN,
+        status=status,
+        measured_value=measured,
+        threshold=float(thresholds.max_gap_days),
+        affected_tickers=tuple(sorted(affected)),
+    )
+
+
+def check_no_excessive_stale_price_run(
+    panel: pd.DataFrame, thresholds: QualityThresholds
+) -> CheckResult:
+    """FAIL if any ticker has a run of identically-repeated prices longer than `max_stale_days`.
+
+    TECH_SPEC.md §4 STAGE 2 FAILURE CONDITION: "any stale-price run
+    longer than `max_stale_days`." A run of `N` consecutive, bit-identical
+    non-`NaN` prices in one ticker's own series has run length `N` --
+    for a liquid security this signals a data problem, not a genuinely
+    flat market (see this module's docstring, WARN check 3).
+
+    `measured_value[ticker]` is that ticker's longest stale-price run
+    length (`0.0` for an empty series; `1.0` for a series with no
+    repeated adjacent values, since every single observation is trivially
+    a "run" of length one). `threshold` is `float(thresholds.max_stale_days)`.
+    `affected_tickers` names every ticker whose longest run exceeds it.
+    """
+    measured: dict[str, float] = {}
+    affected: list[str] = []
+    for ticker in sorted(str(column) for column in panel.columns):
+        series = panel[ticker]
+        longest_stale_run = _max_equal_run(float(value) for value in series)
+        measured[ticker] = float(longest_stale_run)
+        if longest_stale_run > thresholds.max_stale_days:
+            affected.append(ticker)
+
+    status = CheckStatus.FAIL if affected else CheckStatus.PASS
+    return CheckResult(
+        check_id=CHECK_NO_EXCESSIVE_STALE_RUN,
+        status=status,
+        measured_value=measured,
+        threshold=float(thresholds.max_stale_days),
+        affected_tickers=tuple(sorted(affected)),
+    )
+
+
+def check_missing_observations_within_tolerance(
+    panel: pd.DataFrame, thresholds: QualityThresholds
+) -> CheckResult:
+    """WARN if any ticker's missing-observation fraction is at or above `warn_missing_pct`.
+
+    TECH_SPEC.md §4 STAGE 2 FAILURE CONDITION: "missing observations
+    between `warn_missing_pct` and `fail_missing_pct`." Distinct from
+    ticket 2.8's coverage-ratio-vs-lookback check: this one is about gaps
+    *within* the data already present in `panel` (a ticker's own `NaN`
+    count divided by `len(panel)`, the panel's own row count -- the
+    observation grid this particular provider response already has), not
+    about how much of the requested lookback window is covered overall.
+
+    **Documented scope caveat**: BUILD_BACKLOG.md ticket 2.5's brief
+    explicitly scopes this check under its "WARN checks (3)" list, with
+    exactly 3 FAIL checks named separately and this one not among them.
+    TECH_SPEC.md §4 STAGE 2's own FAILURE CONDITION table likewise lists
+    no separate FAIL condition for "missing observations >=
+    `fail_missing_pct`" (that phrase's only appearance is as the WARN
+    band's own upper bound). This function therefore only ever produces
+    `PASS` or `WARN` -- a missing fraction at or above `fail_missing_pct`
+    is still reported as `WARN` (with its true, uncapped `measured_value`
+    visible), never escalated to `FAIL` by this check. If a future ticket
+    determines a missing-fraction FAIL gate belongs here after all, that
+    is a deliberate, separate change to this function, not a silent gap.
+
+    `measured_value[ticker]` is that ticker's missing fraction (`NaN`
+    count / `len(panel)`, `0.0` if `panel` has no rows). `threshold` is
+    `float(thresholds.warn_missing_pct)`. `affected_tickers` names every
+    ticker at or above it.
+    """
+    total_rows = len(panel)
+    measured: dict[str, float] = {}
+    affected: list[str] = []
+    for ticker in sorted(str(column) for column in panel.columns):
+        missing_count = float(panel[ticker].isna().sum())
+        missing_pct = missing_count / total_rows if total_rows > 0 else 0.0
+        measured[ticker] = missing_pct
+        if missing_pct >= thresholds.warn_missing_pct:
+            affected.append(ticker)
+
+    status = CheckStatus.WARN if affected else CheckStatus.PASS
+    return CheckResult(
+        check_id=CHECK_MISSING_OBSERVATIONS_WITHIN_TOLERANCE,
+        status=status,
+        measured_value=measured,
+        threshold=float(thresholds.warn_missing_pct),
+        affected_tickers=tuple(sorted(affected)),
+    )
+
+
+def check_no_excessive_daily_return_outlier(
+    panel: pd.DataFrame, thresholds: QualityThresholds
+) -> CheckResult:
+    """WARN if any ticker has a daily return more than `outlier_sigma` from its own mean.
+
+    TECH_SPEC.md §4 STAGE 2 FAILURE CONDITION: "daily return magnitude
+    beyond `outlier_sigma`." Daily simple returns are computed locally
+    (`Series.pct_change(fill_method=None)`, mirroring
+    `domain/analytics.py`'s `daily_simple_returns` -- never
+    forward-filling a missing price into a fabricated return) and
+    z-scored against that *same ticker's own* sample mean/standard
+    deviation (`ddof=1`) -- never a cross-ticker or panel-wide
+    statistic.
+
+    A ticker with fewer than 2 valid returns, or whose returns have zero
+    sample variance (every return identical), has an undefined z-score;
+    both are treated as "no outlier detected" (`measured_value=0.0`)
+    rather than raising or dividing by zero -- an all-identical return
+    series is definitionally not an outlier relative to itself.
+
+    `measured_value[ticker]` is that ticker's largest `|z-score|` across
+    its own return series. `threshold` is `float(thresholds.outlier_sigma)`.
+    `affected_tickers` names every ticker whose largest `|z-score|`
+    strictly exceeds it.
+    """
+    measured: dict[str, float] = {}
+    affected: list[str] = []
+    for ticker in sorted(str(column) for column in panel.columns):
+        returns = panel[ticker].pct_change(fill_method=None).dropna()
+        if len(returns) < 2:
+            measured[ticker] = 0.0
+            continue
+
+        mean = float(returns.mean())
+        std = float(returns.std(ddof=1))
+        if std == 0.0 or not math.isfinite(std):
+            measured[ticker] = 0.0
+            continue
+
+        z_scores = (returns - mean).abs() / std
+        max_abs_z = float(z_scores.max())
+        measured[ticker] = max_abs_z
+        if max_abs_z > thresholds.outlier_sigma:
+            affected.append(ticker)
+
+    status = CheckStatus.WARN if affected else CheckStatus.PASS
+    return CheckResult(
+        check_id=CHECK_NO_EXCESSIVE_RETURN_OUTLIER,
+        status=status,
+        measured_value=measured,
+        threshold=float(thresholds.outlier_sigma),
+        affected_tickers=tuple(sorted(affected)),
+    )
+
+
+def check_cache_not_stale(
+    panel: pd.DataFrame, provenance: DataProvenance, thresholds: QualityThresholds
+) -> CheckResult:
+    """WARN if `provenance.cache_age` exceeds `thresholds.cache_max_age`.
+
+    TECH_SPEC.md §4 STAGE 2 FAILURE CONDITION: "cache served older than
+    `cache_max_age`." Consumes `DataProvenance.cache_hit`/`.cache_age`
+    (ticket 2.4, `adapters/cache.py`'s `CachingPriceProvider`) for the
+    first time in this codebase -- closing the open thread ticket 2.4's
+    reviewer flagged (`IMPLEMENTATION_STATE.md` Known Item 7).
+
+    Unlike every other check in this module, cache staleness is a
+    whole-request property, not a per-ticker one -- one cache entry
+    backs the entire panel (`adapters/cache.py`'s cache-key design), so
+    there is no per-ticker staleness to measure independently.
+    `measured_value` therefore holds a single descriptive entry,
+    `{"cache_age_seconds": <float>}`, rather than one entry per ticker.
+    On WARN, `affected_tickers` names *every* ticker in `panel` -- since
+    staleness genuinely applies to the whole panel uniformly, naming
+    every ticker is the honest reading of "which tickers are affected",
+    not an arbitrary/empty placeholder for a whole-panel condition.
+
+    `provenance.cache_hit is None` or `.cache_age is None` (a provider
+    that was never wrapped in `CachingPriceProvider`) is not itself a
+    defect -- there is nothing to check, so this returns `PASS` with an
+    empty `measured_value` and empty `affected_tickers`, never a
+    fabricated staleness figure.
+    """
+    if provenance.cache_hit is None or provenance.cache_age is None:
+        return CheckResult(
+            check_id=CHECK_CACHE_NOT_STALE,
+            status=CheckStatus.PASS,
+            measured_value={},
+            threshold=thresholds.cache_max_age.total_seconds(),
+            affected_tickers=(),
+        )
+
+    age_seconds = provenance.cache_age.total_seconds()
+    threshold_seconds = thresholds.cache_max_age.total_seconds()
+    is_stale = provenance.cache_age > thresholds.cache_max_age
+
+    status = CheckStatus.WARN if is_stale else CheckStatus.PASS
+    affected = tuple(sorted(str(column) for column in panel.columns)) if is_stale else ()
+
+    return CheckResult(
+        check_id=CHECK_CACHE_NOT_STALE,
+        status=status,
+        measured_value={"cache_age_seconds": age_seconds},
+        threshold=threshold_seconds,
+        affected_tickers=affected,
+    )
+
+
+# --- The registry runner ----------------------------------------------------
+
+
+def run_registered_checks(
+    panel: pd.DataFrame,
+    provenance: DataProvenance,
+    thresholds: QualityThresholds | None = None,
+) -> DataQualityReport:
+    """Run every registered check against `panel`/`provenance` and bundle the results.
+
+    TECH_SPEC.md §4 STAGE 2 PROCESS: "run every registered data-quality
+    check." Runs all six checks this ticket owns (see this module's
+    docstring for the checks explicitly deferred to other tickets) and
+    returns a `DataQualityReport` of exactly `len(REGISTERED_CHECK_IDS)`
+    (six) `CheckResult`s, in `REGISTERED_CHECK_IDS` order, always -- a
+    passing check's result is still present, with `status=PASS`.
+
+    `thresholds` defaults to `QualityThresholds()`'s documented defaults
+    if not supplied.
+    """
+    resolved_thresholds = thresholds if thresholds is not None else QualityThresholds()
+
+    results = (
+        check_no_non_positive_prices(panel),
+        check_no_excessive_consecutive_gap_run(panel, resolved_thresholds),
+        check_no_excessive_stale_price_run(panel, resolved_thresholds),
+        check_missing_observations_within_tolerance(panel, resolved_thresholds),
+        check_no_excessive_daily_return_outlier(panel, resolved_thresholds),
+        check_cache_not_stale(panel, provenance, resolved_thresholds),
+    )
+    return DataQualityReport(results=results)
