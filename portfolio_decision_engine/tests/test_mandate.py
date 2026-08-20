@@ -1374,6 +1374,10 @@ def test_scan_detects_sum_of_lower_bounds_exceeding_one() -> None:
     assert finding.rule_ids == ("MIN_POSITION",)
     assert finding.ticker is None
     assert finding.computed_sum == pytest.approx(1.20)
+    # AC-8 requires the description itself to name the contradicting rule id(s), mirroring
+    # `_scan_inverted_bounds`'s own "from rule(s) (...)" phrasing -- not merely the class
+    # and the computed sum.
+    assert "MIN_POSITION" in finding.description
 
 
 def test_scan_detects_sum_of_upper_bounds_below_one() -> None:
@@ -1404,6 +1408,10 @@ def test_scan_detects_sum_of_upper_bounds_below_one() -> None:
     assert finding.rule_ids == ("MAX_POSITION",)
     assert finding.ticker is None
     assert finding.computed_sum == pytest.approx(0.80)
+    # AC-8 requires the description itself to name the contradicting rule id(s), mirroring
+    # `_scan_inverted_bounds`'s own "from rule(s) (...)" phrasing -- not merely the class
+    # and the computed sum.
+    assert "MAX_POSITION" in finding.description
 
 
 def test_scan_finds_nothing_for_the_real_balanced_mandate_v1_over_a_four_ticker_universe() -> None:

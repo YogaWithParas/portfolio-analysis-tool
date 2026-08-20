@@ -383,11 +383,11 @@ def test_sum_of_lower_bounds_exceeding_one_pre_empts_the_solve(
     assert len(findings) == 1  # sanity-check the premise
     assert findings[0].contradiction_class is ContradictionClass.SUM_OF_LOWER_BOUNDS_EXCEEDS_ONE
     assert findings[0].computed_sum == pytest.approx(1.04)
-    # The specific contradicting rule is named on the finding's own structured
-    # rule_ids field (AC-8's "naming the contradicting rules") -- unlike the
-    # INVERTED_BOUNDS class above, this portfolio-wide sum class's free-text
-    # `description` reports the computed sum, not a restated rule id.
+    # The specific contradicting rule is named both on the finding's own structured
+    # rule_ids field, and interpolated into its free-text description (AC-8's "naming
+    # the contradicting rules"), mirroring the INVERTED_BOUNDS class above.
     assert findings[0].rule_ids == ("MIN_POSITION",)
+    assert "MIN_POSITION" in findings[0].description
 
     mu, sigma = _mu_sigma_for(tickers)
     minimize_spy = _never_calls_minimize_spy()
@@ -404,7 +404,11 @@ def test_sum_of_lower_bounds_exceeding_one_pre_empts_the_solve(
         )
 
     minimize_spy.assert_not_called()
-    assert ContradictionClass.SUM_OF_LOWER_BOUNDS_EXCEEDS_ONE.value in str(excinfo.value)
+    message = str(excinfo.value)
+    assert ContradictionClass.SUM_OF_LOWER_BOUNDS_EXCEEDS_ONE.value in message
+    # The MandateInfeasible message itself -- not merely the finding's structured
+    # rule_ids field -- names the specific contradicting rule id (AC-8).
+    assert "MIN_POSITION" in message
 
 
 def test_sum_of_upper_bounds_below_one_pre_empts_the_solve(
@@ -430,10 +434,11 @@ def test_sum_of_upper_bounds_below_one_pre_empts_the_solve(
     assert len(findings) == 1  # sanity-check the premise
     assert findings[0].contradiction_class is ContradictionClass.SUM_OF_UPPER_BOUNDS_BELOW_ONE
     assert findings[0].computed_sum == pytest.approx(0.96)
-    # See the sum-of-lower-bounds test above for why this class's rule id is
-    # asserted on the finding's own structured rule_ids field rather than in
-    # the exception's free-text message.
+    # The specific contradicting rule is named both on the finding's own structured
+    # rule_ids field, and interpolated into its free-text description (AC-8's "naming
+    # the contradicting rules"), mirroring the INVERTED_BOUNDS class above.
     assert findings[0].rule_ids == ("MAX_POSITION",)
+    assert "MAX_POSITION" in findings[0].description
 
     mu, sigma = _mu_sigma_for(tickers)
     minimize_spy = _never_calls_minimize_spy()
@@ -450,7 +455,11 @@ def test_sum_of_upper_bounds_below_one_pre_empts_the_solve(
         )
 
     minimize_spy.assert_not_called()
-    assert ContradictionClass.SUM_OF_UPPER_BOUNDS_BELOW_ONE.value in str(excinfo.value)
+    message = str(excinfo.value)
+    assert ContradictionClass.SUM_OF_UPPER_BOUNDS_BELOW_ONE.value in message
+    # The MandateInfeasible message itself -- not merely the finding's structured
+    # rule_ids field -- names the specific contradicting rule id (AC-8).
+    assert "MAX_POSITION" in message
 
 
 # ============================================================================

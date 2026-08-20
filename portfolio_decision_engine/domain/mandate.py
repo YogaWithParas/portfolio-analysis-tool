@@ -1373,8 +1373,9 @@ def _scan_sum_bounds(
                 contradiction_class=ContradictionClass.SUM_OF_LOWER_BOUNDS_EXCEEDS_ONE,
                 description=(
                     f"Sigma(effective lower bounds) over universe={universe!r} is "
-                    f"{lower_sum!r}, exceeding 1.0 -- even holding every ticker at its "
-                    "minimum floor already over-allocates the portfolio"
+                    f"{lower_sum!r}, exceeding 1.0 (from rule(s) "
+                    f"{tuple(sorted(lower_rule_ids))!r}) -- even holding every ticker at "
+                    "its minimum floor already over-allocates the portfolio"
                 ),
                 rule_ids=tuple(sorted(lower_rule_ids)),
                 computed_sum=lower_sum,
@@ -1386,8 +1387,9 @@ def _scan_sum_bounds(
                 contradiction_class=ContradictionClass.SUM_OF_UPPER_BOUNDS_BELOW_ONE,
                 description=(
                     f"Sigma(effective upper bounds) over universe={universe!r} is "
-                    f"{upper_sum!r}, below 1.0 -- even holding every ticker at its maximum "
-                    "ceiling still cannot reach full investment"
+                    f"{upper_sum!r}, below 1.0 (from rule(s) "
+                    f"{tuple(sorted(upper_rule_ids))!r}) -- even holding every ticker at "
+                    "its maximum ceiling still cannot reach full investment"
                 ),
                 rule_ids=tuple(sorted(upper_rule_ids)),
                 computed_sum=upper_sum,
