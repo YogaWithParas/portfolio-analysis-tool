@@ -74,7 +74,6 @@ omit = [
     "portfolio_decision_engine/pipeline/runner.py",
     "portfolio_decision_engine/pipeline/context.py",
     "portfolio_decision_engine/pipeline/identity.py",
-    "portfolio_decision_engine/adapters/cache.py",
     "portfolio_decision_engine/adapters/clock.py",
     "portfolio_decision_engine/tests/*",
 ]
