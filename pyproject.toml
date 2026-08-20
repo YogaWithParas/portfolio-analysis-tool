@@ -66,7 +66,6 @@ branch = true
 # in the report until then.
 omit = [
     "portfolio_decision_engine/domain/mandate.py",
-    "portfolio_decision_engine/domain/analytics.py",
     "portfolio_decision_engine/domain/optimizer.py",
     "portfolio_decision_engine/domain/comparison.py",
     "portfolio_decision_engine/domain/explanation.py",

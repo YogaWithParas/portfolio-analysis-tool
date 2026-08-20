@@ -49,7 +49,7 @@ class UniverseMismatch(ValueError):
     """
 
 
-class _TickerLabelled(Mapping[str, float]):
+class TickerLabelled(Mapping[str, float]):
     """Shared ticker-labelled mapping mechanics for `Weights` and `Holdings`.
 
     Wraps a `dict[str, float]` behind the standard `Mapping` interface,
@@ -60,7 +60,12 @@ class _TickerLabelled(Mapping[str, float]):
 
     Not intended to be instantiated directly — `Weights` and `Holdings`
     subclass it to each carry a distinct, domain-specific type identity
-    even though the storage and access mechanics are identical.
+    even though the storage and access mechanics are identical. Also
+    the base class for `domain/analytics.py`'s `ExpectedReturns`
+    (ticket 1.3) — deliberately public (no leading underscore) rather
+    than module-private, since it is shared ticker-labelled mapping
+    infrastructure reused across `domain/` modules, not an
+    implementation detail confined to this one.
     """
 
     __slots__ = ("_values",)
@@ -99,7 +104,7 @@ class _TickerLabelled(Mapping[str, float]):
     # mutable-by-copy value objects, not intended as dict/set keys.
 
 
-class Weights(_TickerLabelled):
+class Weights(TickerLabelled):
     """Ticker-labelled portfolio weights — TECH_SPEC.md §3.1.
 
     Never positional: the canonical constructor takes a
@@ -136,7 +141,7 @@ class Weights(_TickerLabelled):
         return cls(values)
 
 
-class Holdings(_TickerLabelled):
+class Holdings(TickerLabelled):
     """Ticker-labelled holdings — TECH_SPEC.md §3.1.
 
     The minimal ticker-labelled counterpart to `Weights`: ticker ->
