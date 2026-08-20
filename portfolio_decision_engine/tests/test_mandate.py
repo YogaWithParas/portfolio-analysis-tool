@@ -33,6 +33,7 @@ from portfolio_decision_engine.domain.mandate import (
     RuleEvaluation,
     RuleStatus,
     RuleTickerNotFound,
+    RuleTickerNotInUniverse,
     RuleType,
     _merge_one_ticker,
     evaluate_mandate,
@@ -1249,6 +1250,31 @@ def test_merged_bounds_derives_exclusively_from_bound_contribution_no_second_rep
 
 
 # =============================================================================
+# BUILD_BACKLOG.md ticket 3.7c revision -- RuleTickerNotInUniverse
+# =============================================================================
+#
+# Mirrors test_evaluate_raises_when_specific_ticker_rule_names_absent_ticker's
+# own placement/style (this module's "Consumer 1" section above), one level
+# up: a rule naming a ticker absent from the given `universe` tuple entirely
+# (not merely a ticker this particular rule does not constrain) must raise
+# loudly here too, rather than being silently ignored by every ticker in the
+# merge/scan below (see RuleTickerNotInUniverse's own docstring for the full
+# defect this closes -- BUILD_BACKLOG.md ticket 3.7c's own revision, found by
+# a blind review of this ticket's first round).
+
+
+def test_merged_position_bounds_raises_when_a_rule_names_a_ticker_absent_from_universe() -> None:
+    rule = MandateRule(
+        id="MAX_TSLA", type=RuleType.POSITION_UPPER_BOUND, limit=0.25, applies_to="TSLA"
+    )
+    spec = MandateSpec(mandate_id="test-mandate", rules=(rule,))
+    universe = ("AAPL", "MSFT")  # TSLA absent
+
+    with pytest.raises(RuleTickerNotInUniverse, match="TSLA"):
+        merged_position_bounds(spec, universe)
+
+
+# =============================================================================
 # BUILD_BACKLOG.md ticket 3.7a -- scan_for_contradictions
 # =============================================================================
 #
@@ -1546,6 +1572,28 @@ def test_contradiction_finding_sum_class_requires_a_computed_sum() -> None:
             description="test",
             rule_ids=("A",),
         )
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.7c revision -- RuleTickerNotInUniverse
+# =============================================================================
+#
+# Same defect class as this module's earlier
+# test_merged_position_bounds_raises_when_a_rule_names_a_ticker_absent_from_
+# universe, proven directly against scan_for_contradictions too -- both
+# public functions route through the same shared
+# _validate_rules_reference_universe check.
+
+
+def test_scan_for_contradictions_raises_when_a_rule_names_a_ticker_absent_from_universe() -> None:
+    rule = MandateRule(
+        id="MAX_TSLA", type=RuleType.POSITION_UPPER_BOUND, limit=0.25, applies_to="TSLA"
+    )
+    spec = MandateSpec(mandate_id="test-mandate", rules=(rule,))
+    universe = ("AAPL", "MSFT")  # TSLA absent
+
+    with pytest.raises(RuleTickerNotInUniverse, match="TSLA"):
+        scan_for_contradictions(spec, universe)
 
 
 # =============================================================================

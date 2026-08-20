@@ -842,6 +842,146 @@ class InvertedPositionBoundError(ValueError):
     """
 
 
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.7c -- revision: reachable-universe validation
+# =============================================================================
+#
+# A blind review of this ticket's first round found a genuine, BLOCKING gap
+# neither that round's own audit (this module's "Item 1" docstring section
+# in `tests/test_invariant_no_silent_mandate_relaxation.py`, since corrected)
+# nor `MandateRule.bound_contribution` itself ever checked: a `MandateRule`
+# whose `applies_to` names a specific ticker that is not a member of
+# `universe` AT ALL (not merely a ticker `bound_contribution` does not
+# constrain for THIS rule -- genuinely absent from `universe` itself)
+# contributes `(None, None)` for every ticker `bound_contribution` is asked
+# about, silently. Every consumer of `bound_contribution` --
+# `_merge_one_ticker`, and transitively `merged_position_bounds`,
+# `_scan_inverted_bounds`, `_scan_sum_bounds`, `scan_for_contradictions` --
+# then proceeds as if that rule had never been declared at all, with no
+# exception and no signal of any kind. Contrast this with
+# `MandateRule.evaluate`'s own `RuleTickerNotFound` (this module's
+# CHECK_MANDATE-side consumer), which already raises loudly for exactly this
+# defect class -- a specific-ticker rule whose ticker is absent, there from
+# a `Weights` object, here from a `universe` tuple. No analogous raise
+# existed anywhere on the OPTIMIZE side before this revision.
+#
+# `RuleTickerNotInUniverse` and `_validate_rules_reference_universe` below
+# close that gap. They are deliberately NOT a change to
+# `MandateRule.bound_contribution` itself (ticket 3.1, already reviewed
+# several times over across this session's various tickets touching this
+# module) -- that method's own narrow, unmodified contract is "what does
+# this rule contribute to each ticker in the *given* universe", which is
+# not itself wrong. The missing property, "is every rule's own applies_to
+# actually IN that universe at all", is a property of the `(spec,
+# universe)` PAIR as a whole, not of `bound_contribution`'s own per-ticker
+# logic -- so it is validated once, up front, by a small, separate
+# function, called at the top of both `merged_position_bounds` and
+# `scan_for_contradictions` (rather than folded into `_merge_one_ticker`
+# itself, which is called once PER TICKER by both of those functions and
+# would otherwise re-run, and re-raise, the identical whole-spec check once
+# per ticker for no benefit). This keeps `_merge_one_ticker`'s own
+# per-ticker contract exactly as ticket 3.5/3.7a already built and reviewed
+# it, while still guaranteeing both of its public callers are covered by
+# one shared check that cannot drift between them.
+#
+# A new, narrowly-named exception (`RuleTickerNotInUniverse`), not a reuse
+# of `RuleTickerNotFound`, is introduced: both describe "a rule names a
+# ticker not available in this context", but the contexts are genuinely
+# different data shapes -- `RuleTickerNotFound` is raised by
+# `MandateRule.evaluate` against a `Weights` object (an already-*measured*
+# portfolio, evaluation time), while `RuleTickerNotInUniverse` is raised
+# here against a `universe: tuple[str, ...]` (an *investable set of
+# tickers*, no weights involved at all, bound-construction time). Reusing
+# `RuleTickerNotFound` for both would make a `except RuleTickerNotFound:`
+# handler written for one context silently also catch the other, genuinely
+# different, failure -- keeping them distinct exception types (both,
+# however, `KeyError` subclasses, mirroring `RuleTickerNotFound`'s own
+# choice of base class for "a name that should have been a valid key,
+# wasn't") preserves the ability to handle either narrowly.
+#
+# Wildcard rules (`applies_to == "*"`) are never checked here -- a
+# wildcard rule is defined over whatever `universe` actually is, by
+# construction (see `bound_contribution`'s own `is_wildcard` branch); it
+# cannot itself "name a ticker absent from the universe."
+#
+# Since `optimize_portfolio` already calls `scan_for_contradictions`
+# (ticket 3.7b's own pre-solve wiring) before it later calls
+# `merged_position_bounds` to build the solver's actual bounds, this fix
+# makes the defect unreachable via `optimize_portfolio`'s own call path
+# automatically: `scan_for_contradictions`'s own new
+# `_validate_rules_reference_universe` call raises before
+# `merged_position_bounds` is ever reached for the same `(mandate,
+# universe)` pair. No change to `domain/optimizer.py` was needed or made --
+# confirmed directly by this revision's own new
+# `test_optimize_portfolio_raises_rule_ticker_not_in_universe_end_to_end_and_
+# never_calls_minimize` test in `tests/test_invariant_no_silent_mandate_
+# relaxation.py`.
+
+
+class RuleTickerNotInUniverse(KeyError):
+    """A `MandateRule.applies_to` names a specific ticker absent from a `universe` tuple.
+
+    Raised by `_validate_rules_reference_universe` -- called once, up
+    front, by both `merged_position_bounds` and `scan_for_contradictions`
+    -- whenever a non-wildcard rule's `applies_to` is not a member of the
+    given `universe`. Never silently ignored: see this module's own
+    "BUILD_BACKLOG.md ticket 3.7c -- revision" docstring section above for
+    the full defect this closes and why this is a new, distinct exception
+    type rather than a reuse of `RuleTickerNotFound` (this module's
+    CHECK_MANDATE-side analogue, raised by `MandateRule.evaluate` for the
+    structurally similar but data-shape-distinct case of a ticker absent
+    from a `Weights` object rather than a `universe` tuple).
+    """
+
+
+def _validate_rules_reference_universe(spec: MandateSpec, universe: tuple[str, ...]) -> None:
+    """Raise `RuleTickerNotInUniverse` if any non-wildcard rule in `spec.rules` names a
+    ticker absent from `universe`.
+
+    Names EVERY offending rule at once (`rule.id` and `rule.applies_to`),
+    never only the first found -- mirroring this codebase's general
+    "never silently drop / never report only the worst offender"
+    discipline (e.g. `MalformedMandateConfigError`'s own "missing key(s)"
+    listing every missing key together, `RuleEvaluation.affected_tickers`
+    never collapsing to only one ticker).
+
+    Wildcard rules (`applies_to == "*"`) are never flagged -- see this
+    module's own "BUILD_BACKLOG.md ticket 3.7c -- revision" docstring
+    section above for why a wildcard rule cannot itself be "absent from
+    the universe."
+
+    Called once, at the top of both `merged_position_bounds` and
+    `scan_for_contradictions`, before either function's own main
+    per-ticker loop -- not folded into `_merge_one_ticker` itself, which
+    both of those functions call once PER TICKER and would otherwise
+    re-run this identical whole-spec check redundantly. See this module's
+    own "BUILD_BACKLOG.md ticket 3.7c -- revision" docstring section above
+    for the full placement reasoning.
+    """
+    universe_set = set(universe)
+    offending = sorted(
+        (rule.id, rule.applies_to)
+        for rule in spec.rules
+        if not rule.is_wildcard and rule.applies_to not in universe_set
+    )
+    if not offending:
+        return
+    details = ", ".join(
+        f"id={rule_id!r} applies_to={applies_to!r}" for rule_id, applies_to in offending
+    )
+    raise RuleTickerNotInUniverse(
+        f"MandateSpec({spec.mandate_id!r}) has {len(offending)} rule(s) whose applies_to "
+        f"is absent from universe={universe!r}: {details}. Left unvalidated, "
+        "MandateRule.bound_contribution would silently contribute (None, None) for such "
+        "a rule at every ticker in universe, with no signal of any kind, and this rule "
+        "would be entirely and silently ignored by both merged_position_bounds and "
+        "scan_for_contradictions -- raised here instead, before either function's own "
+        "main loop, mirroring RuleTickerNotFound's own established CHECK_MANDATE-side "
+        "precedent for exactly this defect class (a rule names a ticker not available in "
+        "this context)."
+    )
+
+
 # --- Shared per-ticker merge primitive -------------------------------------
 #
 # `_merge_one_ticker` is the SINGLE implementation of the max/min-with-
@@ -938,7 +1078,15 @@ def merged_position_bounds(
     module's "Design: no separate constraint definition" note above.
     `spec.rules == ()` (no rules at all) is a legitimate input: every
     ticker merges to the implicit `(0.0, 1.0)` box.
+
+    Raises `RuleTickerNotInUniverse` (ticket 3.7c revision) before any
+    merge is attempted if any non-wildcard rule in `spec.rules` names a
+    ticker absent from `universe` -- see that exception's own docstring
+    and this module's "BUILD_BACKLOG.md ticket 3.7c -- revision" docstring
+    section above.
     """
+    _validate_rules_reference_universe(spec, universe)
+
     merged: dict[str, tuple[float, float]] = {}
     for ticker in universe:
         lower, _lower_winners, upper, _upper_winners = _merge_one_ticker(spec, universe, ticker)
@@ -1269,13 +1417,27 @@ def scan_for_contradictions(
     ticker -- a well-formed mandate produces no findings. Never raises for
     a contradictory `MandateSpec`; reports every finding as data instead
     (this is a pure, read-only diagnostic scan, not a fail-fast guard like
-    `merged_position_bounds`'s own `InvertedPositionBoundError`).
+    `merged_position_bounds`'s own `InvertedPositionBoundError`) -- except
+    for `RuleTickerNotInUniverse` below, which is not a *contradiction*
+    between rules at all, but a malformed `(spec, universe)` pairing that
+    makes the scan itself meaningless to run.
 
     Reads bounds exclusively via `MandateRule.bound_contribution` (ticket
     3.1, unmodified) -- no second, parallel bounds representation, mirroring
     `merged_position_bounds`'s own "Design: no separate constraint
     definition" precedent.
+
+    Raises `RuleTickerNotInUniverse` (ticket 3.7c revision) before any
+    scan is attempted if any non-wildcard rule in `spec.rules` names a
+    ticker absent from `universe` -- see that exception's own docstring
+    and this module's "BUILD_BACKLOG.md ticket 3.7c -- revision" docstring
+    section above. This is the only case in which this function raises
+    rather than reports a finding as data; it happens before either scan
+    below even begins, since a rule this defective cannot be meaningfully
+    merged/summed at all.
     """
+    _validate_rules_reference_universe(spec, universe)
+
     findings: list[ContradictionFinding] = []
     findings.extend(_scan_inverted_bounds(spec, universe))
     findings.extend(_scan_sum_bounds(spec, universe))
