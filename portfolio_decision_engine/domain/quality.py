@@ -145,10 +145,12 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import date, timedelta
 from enum import IntEnum
 
 import pandas as pd
+from pandas.tseries.holiday import AbstractHolidayCalendar, USFederalHolidayCalendar
+from pandas.tseries.offsets import CustomBusinessDay
 
 from portfolio_decision_engine.domain.market_data import DataProvenance
 
@@ -674,3 +676,466 @@ def run_registered_checks(
         check_cache_not_stale(panel, provenance, resolved_thresholds),
     )
     return DataQualityReport(results=results)
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 2.7 -- `HistoryCoverageReport`
+# =============================================================================
+#
+# TECH_SPEC.md §4 STAGE 2 PROCESS: "...record each security's first
+# available observation, inception relative to the requested lookback,
+# observation count and coverage ratio...". OUTPUT: "`HistoryCoverageReport`
+# (per ticker: first/last observation, inception-vs-lookback flag,
+# observations available, coverage ratio)". Acceptance criterion:
+# "Reported for every ticker on every run, including passing ones."
+#
+# --- Scope: purely descriptive, no PASS/WARN/FAIL ---------------------------
+#
+# This is deliberately NOT a `CheckResult`/`CheckStatus`-shaped thing, and
+# does not decide anything. TECH_SPEC.md §4's own governing callout for
+# this exact concept: "Inception is reported, not punished. A security
+# whose inception falls inside the requested lookback is not an automatic
+# FAIL. Its inception and available history are reported, and the outcome
+# is decided by the explicit coverage and minimum-observation thresholds
+# above." Applying `fail_coverage_ratio`/`warn_coverage_ratio`/
+# `min_observations_per_asset` to what is computed below is ticket 2.8's
+# job ("Coverage-threshold decision logic"), not built in this codebase
+# yet. `TickerCoverage`/`HistoryCoverageReport` below carry no status
+# field at all -- a future ticket 2.8 consumes this report's numbers and
+# produces its own `CheckResult`(s) from them.
+#
+# --- Design: where this lives ------------------------------------------------
+#
+# Extends this module rather than adding a new file, mirroring ticket
+# 2.3's pattern of extending an existing port/module for a closely
+# related STAGE 2 concept: TECH_SPEC.md §4 STAGE 2's OUTPUT row lists
+# `HistoryCoverageReport` immediately alongside `DataQualityReport` as a
+# sibling STAGE 2 output, and this module already holds the
+# quality-adjacent frozen-dataclass-report idiom (`CheckResult`,
+# `DataQualityReport`) this section reuses.
+#
+# --- Design: `coverage_ratio`'s exact formula --------------------------------
+#
+# The spec states the *principle* (inception-aware; never punish a young
+# security for not existing before it did) but not the arithmetic. Chosen
+# here, precisely:
+#
+#   eligible window = [max(first_observation, as_of - lookback), as_of]
+#
+# i.e. the window is bounded on the early side by whichever is later --
+# the ticker's own first observation, or the requested lookback's start
+# -- and bounded on the late side by `as_of` itself (NOT by the ticker's
+# own `last_observation`). This is a deliberate choice: bounding by
+# `as_of` means a security that stopped trading (delisted) partway
+# through the requested window shows a `coverage_ratio` measurably below
+# 1.0 -- it genuinely does not have current data up to `as_of`, and that
+# is real, useful information for ticket 2.8's threshold decision to see.
+# Bounding by `last_observation` instead would let a delisted security's
+# ratio silently read as "complete" simply because it stopped being
+# measured against any window it no longer has data in, which would mask
+# exactly the kind of silent problem TECH_SPEC.md §9 ("fail loudly, never
+# degrade silently into plausible wrong output") warns against. A young,
+# still-listed security's ratio is unaffected by this choice, since its
+# `last_observation` and `as_of` coincide in the normal case.
+#
+# Expected observation count over that eligible window is the count of
+# *holiday-aware* business days in `[window_start, window_end]` inclusive:
+# `pandas.bdate_range(start=window_start, end=window_end,
+# freq=_HOLIDAY_AWARE_TRADING_DAY)`, where `_HOLIDAY_AWARE_TRADING_DAY =
+# CustomBusinessDay(calendar=_NYSEApproximateHolidayCalendar())`
+# (module-level constant, defined once, referenced here). Plain
+# weekday-only `pandas.bdate_range` (no `freq=`) counts Monday-Friday
+# only and ignores market holidays entirely -- Christmas, Thanksgiving,
+# MLK Day, etc. that fall on a weekday are still counted as "expected"
+# observations under that formula, which would make *every* genuinely
+# complete real ticker (whose provider legitimately has no observation on
+# those closed days) score `coverage_ratio` measurably, systematically
+# below `1.0` -- not because of any real data-quality problem, but purely
+# from the calendar-grid mismatch.
+#
+# --- Revision history on this calendar (read before changing it again) ------
+#
+# Round 1 used `CustomBusinessDay(calendar=USFederalHolidayCalendar())`
+# directly. That closed the weekday-only gap above, but introduced a new
+# one in the opposite direction: `USFederalHolidayCalendar.rules`
+# includes `USColumbusDay` and a `nearest_workday`-observed Veterans Day
+# rule, and **neither is an NYSE market closure** -- the stock market
+# trades normally on both days. Any eligible window spanning either date,
+# for a ticker with genuine, complete data on it (the normal case, not an
+# edge case), produced `expected_observation_count` *undercounting* the
+# true number of tradable days, so `observation_count` could legitimately
+# exceed it -- `coverage_ratio > 1.0`. Round 2 had separately added a
+# `TickerCoverage.__post_init__` invariant rejecting any ratio outside
+# `[0.0, 1.0]`. Combined, a clean, fully-covered ticker whose window
+# spanned Columbus Day or Veterans Day made the whole
+# `build_history_coverage_report` call raise `ValueError` -- silently
+# aborting the report for every ticker in that run, not just the one with
+# the calendar-mismatch artifact. This revision (round 3) fixes both
+# sides of that interaction. See CLAUDE.md/TECH_SPEC.md §9 ("fail loudly,
+# never degrade silently") -- crashing the whole report over a proxy
+# calendar's own inaccuracy is not "failing loudly" about anything real;
+# it is a false alarm that happens to be shaped like a crash.
+#
+# **Fix, part 1 -- `_NYSEApproximateHolidayCalendar`**: a custom
+# `AbstractHolidayCalendar` whose `rules` are `USFederalHolidayCalendar`'s
+# own rules with the two non-market-closure holidays filtered out by
+# name (`"Columbus Day"`, `"Veterans Day"` -- matching
+# `pandas.tseries.holiday.USFederalHolidayCalendar.rules`'s own
+# `Holiday.name` values; filtering the existing list rather than
+# hand-reconstructing the other nine rules avoids duplicating pandas' own
+# holiday-date arithmetic). Excluded from the expected count (genuine
+# NYSE closures, kept): New Year's Day, Martin Luther King Jr. Day,
+# Washington's Birthday/Presidents' Day, Memorial Day, Juneteenth,
+# Independence Day, Labor Day, Thanksgiving Day, Christmas Day -- nine
+# holidays. Deliberately *not* excluded, because the market trades
+# normally on both: Columbus Day, Veterans Day.
+#
+# **Honest limitation, stated plainly**: this is still a proxy, not a
+# genuine NYSE trading calendar, and still has a known, disclosed gap in
+# the *other* direction -- NYSE also observes Good Friday (a market
+# closure) which is not a US federal holiday at all, so it is not in
+# `_NYSEApproximateHolidayCalendar` and is not excluded from the expected
+# count. A ticker with a window spanning Good Friday and no data on it
+# (the correct, honest behaviour for a real closure) will therefore read
+# `coverage_ratio` marginally below what a genuine NYSE calendar would
+# show -- a residual *undercount* of true coverage, not an overcount. This
+# is a deliberately deferred gap, not silently overlooked: Good Friday is
+# Easter-relative and meaningfully more involved to compute correctly
+# than a name-based filter of already-existing rules, and this ticket is
+# scoped "S" effort. Unlike the Columbus Day/Veterans Day defect this
+# revision fixes, an unaddressed Good Friday gap is safe left as-is: it
+# can only ever push `coverage_ratio` down, and part 2 below (the clamp)
+# is specifically what makes any *upward* calendar mismatch safe --
+# nothing about this residual gap can reach `> 1.0` or crash anything. A
+# future ticket can close it with a genuine NYSE trading calendar if
+# needed; this module's own ticket-2.5 "gap/stale runs measured in panel
+# rows, not calendar days" note above is the same tone/rigor precedent
+# for disclosing a simplification rather than pretending exactness.
+#
+# Sanity check against `domain.conventions.TRADING_DAYS` (`== 252`, the
+# annualisation factor for the actual ~252 US trading days/year): a full
+# calendar year (2024-01-01 through 2024-12-31) of
+# `CustomBusinessDay(calendar=_NYSEApproximateHolidayCalendar())` dates
+# lands at 253 (262 plain weekdays in 2024, minus the 9 holidays this
+# calendar still excludes) -- within two days of `TRADING_DAYS.value`,
+# and closer to the true ~251 NYSE trading days 2024 actually had than
+# the ~262 a plain weekday-only count would give, though no longer as
+# close a match as round 1's (now-incorrect) 251 figure, precisely
+# because Columbus Day and Veterans Day are correctly no longer treated
+# as closures. This is expected and correct: the earlier "closer" number
+# was closer for the wrong reason (two closures counted that never
+# happen).
+#
+#   raw_ratio = observation_count / expected_observation_count
+#   coverage_ratio = min(1.0, raw_ratio)
+#
+# computed over the *eligible* window above -- never over the full
+# requested `lookback` -- which is what makes AC-11's case work: a young
+# security with dense, complete history from its own inception onward
+# scores `coverage_ratio` at or near `1.0`, exactly because the
+# denominator itself only counts days it could possibly have data on.
+#
+# **Fix, part 2 -- the `min(1.0, ...)` clamp, and why it is correct (not
+# just defensive)**: `expected_observation_count` is always an
+# *approximation* of the true tradable-day count (see the disclosed Good
+# Friday gap above, and the Columbus Day/Veterans Day defect this
+# revision fixes for one direction of that approximation). A raw ratio
+# above `1.0` can only mean the *expected* side undercounted relative to
+# genuine, real data the ticker legitimately has -- that is a
+# proxy-calendar limitation, not evidence of anything wrong with the
+# ticker. A ticker with a full, genuinely-observed history must still
+# read as "fully covered" (`1.0`), never crash the run, and never produce
+# a numerically confusing `>1.0` figure that would mean nothing
+# meaningful to a reader or to ticket 2.8's threshold comparisons. The
+# clamp is applied unconditionally, every time, *before*
+# `TickerCoverage` is constructed -- not only when a specific known
+# holiday triggers it -- so this finding class (a proxy-calendar artifact
+# aborting the whole report) can never recur from any future direction
+# of calendar mismatch, known or not yet discovered.
+#
+# This changes what `TickerCoverage.__post_init__`'s own
+# `0.0 <= coverage_ratio <= 1.0` invariant (added in round 2) now means:
+# with this clamp in place, the registry's own computation below can
+# never itself construct a `TickerCoverage` with a ratio outside that
+# range -- the invariant can no longer be tripped by any calendar-mismatch
+# artifact, current or future. It remains in `__post_init__` as a
+# **backstop against a genuine construction bug**: a future caller
+# building a `TickerCoverage` directly (bypassing this function) with a
+# bad/uncomputed ratio, e.g. a hand-rolled value, a refactor that forgets
+# the clamp, or a new code path added later that doesn't route through
+# `build_history_coverage_report` at all. It is deliberately still a hard
+# `raise`, not a second, redundant clamp -- a `TickerCoverage` constructed
+# directly with an out-of-range ratio is a programming error to catch
+# loudly, whereas a raw ratio computed *by this registry* from real
+# `panel` data is never itself a programming error, only ever a proxy-
+# calendar limitation, and is therefore clamped, not rejected.
+#
+# --- Design: the zero-expected-observations edge case -----------------------
+#
+# If `window_start > window_end`, or the two dates enclose no business
+# day at all (e.g. a single-day window that happens to fall on a
+# weekend), `expected_observation_count` is `0`. Dividing by that would
+# raise `ZeroDivisionError`. Chosen behaviour, for a ticker that has at
+# least one real observation: `coverage_ratio = 1.0` -- a vacuously empty
+# eligible window has nothing left to be incomplete about, and the
+# ticker's own non-empty history is proof it is not simply absent. This
+# is distinct from a ticker with genuinely *zero* observations at all
+# (see immediately below), which is never reported as vacuously complete.
+# This edge case's `1.0` is already within range and is unaffected by
+# the `min(1.0, ...)` clamp above -- both simply agree here.
+#
+# --- Design: a ticker with zero observations at all --------------------------
+#
+# `first_observation`/`last_observation` are `None` only for a ticker
+# with zero non-`NaN` observations anywhere in `panel` for its column.
+# Per this port's own discipline (`domain/market_data.py`'s
+# `PriceProvider.get_price_history` docstring; `adapters/fixtures.py`'s
+# `UnknownFixtureTickerError`; `adapters/market_data.py`'s
+# `UnresolvableTickerError`), a ticker this codebase's concrete
+# `PriceProvider` adapters cannot resolve/fetch never reaches `panel` at
+# all -- it raises before returning. An all-`NaN` column for a
+# *requested* ticker is therefore not expected to occur via either
+# adapter built so far. It is nonetheless handled explicitly here, not
+# assumed impossible, consistent with this project's "fail loudly, never
+# silently misreport" discipline (TECH_SPEC.md §9): `observation_count=0`,
+# `inception_within_lookback=True` (there is no observed inception date
+# at all, so it cannot be said to have existed before the lookback
+# window's start -- the most literal, non-fabricated reading), and
+# `coverage_ratio=0.0` (never `1.0` -- a ticker with genuinely zero
+# observations must never be reported as vacuously "complete"; `0.0`
+# is the only honest value when there is data to have and none was
+# found).
+
+# The two `USFederalHolidayCalendar.rules` holidays that are not genuine
+# NYSE market closures -- see this section's "Revision history on this
+# calendar" design note above for why these, specifically, are excluded
+# from `_NYSEApproximateHolidayCalendar` below. Matched by `Holiday.name`
+# (pandas' own rule-naming for these two entries).
+_NON_MARKET_FEDERAL_HOLIDAY_NAMES = frozenset({"Columbus Day", "Veterans Day"})
+
+
+class _NYSEApproximateHolidayCalendar(AbstractHolidayCalendar):
+    """`USFederalHolidayCalendar`'s rules, minus the ones the market doesn't observe.
+
+    Still a proxy, not a genuine NYSE trading calendar -- see this
+    section's design notes (above) for the full reasoning, including the
+    disclosed, still-outstanding Good Friday gap. Built by filtering
+    `USFederalHolidayCalendar.rules` (not hand-reconstructing them) so
+    this stays in sync with pandas' own federal-holiday date arithmetic
+    for the nine holidays it does keep.
+    """
+
+    rules = [
+        rule
+        for rule in USFederalHolidayCalendar.rules
+        if rule.name not in _NON_MARKET_FEDERAL_HOLIDAY_NAMES
+    ]
+
+
+# Defined once, referenced by identity (this module's own established
+# discipline -- see the `CHECK_*` ids above) -- the holiday-aware
+# business-day offset `build_history_coverage_report` passes to
+# `pandas.bdate_range` as `freq=`. See this section's design notes
+# (immediately above) for what it does and does not account for.
+_HOLIDAY_AWARE_TRADING_DAY = CustomBusinessDay(calendar=_NYSEApproximateHolidayCalendar())
+
+
+@dataclass(frozen=True)
+class TickerCoverage:
+    """One ticker's history-coverage record -- TECH_SPEC.md §4 STAGE 2 OUTPUT.
+
+    See this module's ticket-2.7 design notes (immediately above) for the
+    full reasoning behind `coverage_ratio`'s formula and edge cases. This
+    type is purely descriptive -- it carries no PASS/WARN/FAIL status;
+    deciding one from these numbers is ticket 2.8's job.
+
+    - `ticker`: the ticker symbol this record describes.
+    - `first_observation` / `last_observation`: this ticker's own first
+      and last non-`NaN` observation dates present in the panel. Both
+      `None` only for a ticker with zero observations at all (see this
+      module's design notes for why that should be structurally
+      unreachable via this codebase's concrete `PriceProvider` adapters,
+      and why it is handled explicitly regardless).
+    - `observation_count`: count of this ticker's own non-`NaN`
+      observations in the panel (`0` for a ticker with none).
+    - `inception_within_lookback`: `True` if `first_observation` falls
+      strictly after the requested lookback's start date
+      (`as_of - lookback`) -- i.e. this security did not exist for the
+      full requested window. Per AC-11 (MVP_SPEC.md) and TECH_SPEC.md
+      §4's "inception is reported, not punished" callout, this is a
+      reported fact, never itself a FAIL.
+    - `coverage_ratio`: `observation_count` divided by the expected,
+      holiday-aware business-day observation count over this ticker's own
+      *eligible* window (see this module's design notes) -- inception-
+      aware, so a young, densely-observed security is not penalised for
+      its youth. `build_history_coverage_report` clamps this to
+      `min(1.0, raw_ratio)` before constructing this object -- see this
+      module's "Fix, part 2" design note for why a raw ratio above `1.0`
+      is a proxy-calendar limitation, never a reason to raise. Constrained
+      to `[0.0, 1.0]` -- see `__post_init__`.
+    """
+
+    ticker: str
+    first_observation: date | None
+    last_observation: date | None
+    observation_count: int
+    inception_within_lookback: bool
+    coverage_ratio: float
+
+    def __post_init__(self) -> None:
+        if self.observation_count < 0:
+            raise ValueError(
+                f"TickerCoverage({self.ticker!r}).observation_count must be "
+                f">= 0, got {self.observation_count!r}"
+            )
+        if (self.first_observation is None) != (self.last_observation is None):
+            raise ValueError(
+                f"TickerCoverage({self.ticker!r}): first_observation and "
+                "last_observation must both be None or both be set, got "
+                f"first={self.first_observation!r}, last={self.last_observation!r}"
+            )
+        if (
+            self.first_observation is not None
+            and self.last_observation is not None
+            and self.first_observation > self.last_observation
+        ):
+            raise ValueError(
+                f"TickerCoverage({self.ticker!r}): first_observation "
+                f"({self.first_observation!r}) is after last_observation "
+                f"({self.last_observation!r})"
+            )
+        if not 0.0 <= self.coverage_ratio <= 1.0:
+            # Backstop against a genuine construction bug, not a check the
+            # registry's own computation can trigger: build_history_coverage_
+            # report() clamps to min(1.0, raw_ratio) before constructing any
+            # TickerCoverage (this module's "Fix, part 2" design note), so a
+            # ratio out of range here means a caller built a TickerCoverage
+            # directly (bypassing that function) with a bad/uncomputed value
+            # -- e.g. a hand-rolled ratio, or a future refactor that forgets
+            # the clamp -- not a proxy-calendar artifact. That is a
+            # programming error worth raising loudly on, unlike a raw ratio
+            # computed by the registry itself from real panel data, which is
+            # never rejected here, only clamped before it ever arrives.
+            raise ValueError(
+                f"TickerCoverage({self.ticker!r}).coverage_ratio must be "
+                f"in [0.0, 1.0], got {self.coverage_ratio!r}"
+            )
+
+
+@dataclass(frozen=True)
+class HistoryCoverageReport:
+    """Every requested ticker's `TickerCoverage`, bundled -- TECH_SPEC.md §4 STAGE 2 OUTPUT.
+
+    `coverage`: `{ticker: TickerCoverage}` for every ticker in the panel
+    `build_history_coverage_report` was run against. Acceptance criterion
+    (ticket 2.7): "Reported for every ticker on every run, including
+    passing ones" -- `build_history_coverage_report` populates one entry
+    per panel column, always, regardless of how clean or problematic that
+    ticker's history is.
+    """
+
+    coverage: Mapping[str, TickerCoverage]
+
+    @property
+    def tickers(self) -> tuple[str, ...]:
+        """Every ticker named in this report, sorted."""
+        return tuple(sorted(self.coverage))
+
+    def for_ticker(self, ticker: str) -> TickerCoverage:
+        """The single `TickerCoverage` for `ticker`. Raises `KeyError` if not present."""
+        try:
+            return self.coverage[ticker]
+        except KeyError:
+            raise KeyError(
+                f"no TickerCoverage for ticker={ticker!r} in this HistoryCoverageReport"
+            ) from None
+
+
+def build_history_coverage_report(
+    panel: pd.DataFrame, as_of: date, lookback: timedelta
+) -> HistoryCoverageReport:
+    """Build one `TickerCoverage` per column in `panel`.
+
+    TECH_SPEC.md §4 STAGE 2 PROCESS: "record each security's first
+    available observation, inception relative to the requested lookback,
+    observation count and coverage ratio." See this module's ticket-2.7
+    design notes for the full reasoning behind the `coverage_ratio`
+    formula and its edge cases.
+
+    `panel` is the ticker-labelled price panel (as returned in a
+    `PriceHistoryResult.panel`, per `domain/market_data.py`) -- one
+    column per requested ticker. `as_of` and `lookback` are the same
+    explicit request values the panel was retrieved for (never
+    re-derived from `today()`, per TECH_SPEC.md §8).
+
+    Iterates tickers in sorted order (this module's established
+    `sorted(...)` convention for deterministic ticker iteration, per its
+    six existing check functions above), and returns exactly one
+    `TickerCoverage` per panel column, always -- a ticker with a clean,
+    unremarkable, fully-passing history is included exactly like any
+    other, satisfying this ticket's "including passing ones" acceptance
+    criterion.
+    """
+    lookback_start = as_of - lookback
+    coverage: dict[str, TickerCoverage] = {}
+
+    for ticker in sorted(str(column) for column in panel.columns):
+        observed = panel[ticker].dropna()
+
+        if observed.empty:
+            # See this module's "a ticker with zero observations at all"
+            # design note for the reasoning behind every value below.
+            coverage[ticker] = TickerCoverage(
+                ticker=ticker,
+                first_observation=None,
+                last_observation=None,
+                observation_count=0,
+                inception_within_lookback=True,
+                coverage_ratio=0.0,
+            )
+            continue
+
+        observation_dates = pd.DatetimeIndex(observed.index)
+        first_observation = observation_dates.min().date()
+        last_observation = observation_dates.max().date()
+        observation_count = int(len(observed))
+        inception_within_lookback = first_observation > lookback_start
+
+        window_start = max(first_observation, lookback_start)
+        window_end = as_of
+        expected_observation_count = (
+            len(
+                pd.bdate_range(
+                    start=window_start,
+                    end=window_end,
+                    freq=_HOLIDAY_AWARE_TRADING_DAY,
+                )
+            )
+            if window_start <= window_end
+            else 0
+        )
+
+        # min(1.0, ...): a raw ratio above 1.0 can only mean the *expected*
+        # side undercounted relative to genuine, real data this ticker
+        # legitimately has -- a proxy-calendar limitation (see this
+        # module's "Fix, part 2" design note), never evidence of anything
+        # wrong with the ticker. Clamped here, unconditionally, before
+        # TickerCoverage is ever constructed, so this can never raise
+        # TickerCoverage.__post_init__'s coverage_ratio invariant and can
+        # never abort the report for any ticker.
+        coverage_ratio = (
+            1.0
+            if expected_observation_count == 0
+            else min(1.0, observation_count / expected_observation_count)
+        )
+
+        coverage[ticker] = TickerCoverage(
+            ticker=ticker,
+            first_observation=first_observation,
+            last_observation=last_observation,
+            observation_count=observation_count,
+            inception_within_lookback=inception_within_lookback,
+            coverage_ratio=coverage_ratio,
+        )
+
+    return HistoryCoverageReport(coverage=coverage)
