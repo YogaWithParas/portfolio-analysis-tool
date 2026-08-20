@@ -10,13 +10,13 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 
 ```
 ACTIVE_TICKET:              1.5
-STATUS:                     PENDING
-BASELINE_COMMIT:            (to be set when 1.5 starts)
+STATUS:                     BUILDING
+BASELINE_COMMIT:            e08c82d629390bf1460b4902d2643d55758857a4
 REVIEW_CYCLE:               0
 LAST_DETERMINISTIC_RESULT:  PASS (ticket 1.4, after one pre-review fix) — `.venv/Scripts/python.exe -m pytest -v` (exit 0, 64 passed); `.venv/Scripts/python.exe -m ruff check .` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy portfolio_decision_engine` ("Success: no issues found in 27 source files"). All re-run independently by the coordinator. First run found a genuine failure — `realized_cagr()`'s `.prod()` used pandas' default `skipna=True`, silently ignoring a NaN return instead of propagating it (a real silent-data-loss bug, not a flaky test); fixed with `.prod(skipna=False)`, no review cycle consumed per protocol (deterministic failures never reach the Reviewer).
 LAST_REVIEW_RESULT:         PASS (ticket 1.4) — no blocking findings; reviewer independently re-derived the hand-computed example and the skipna fix's correctness by hand; 3 non-blocking notes (reviewer's sandbox blocked both pytest invocation attempts this time, relied on coordinator's results + own manual trace; `len(returns)==0` guard uncovered by any test, not required by AC; the STAGE-3-vs-portfolio-level spec tension is real and unresolved by design, worth keeping in mind for the future STAGE 3 wiring ticket)
 LAST_PASSED_TICKET:         1.4
-LAST_COMMIT:                (set after this commit; see ticket log)
+LAST_COMMIT:                e08c82d629390bf1460b4902d2643d55758857a4 — "ticket 1.4: RET_CAGR_REALIZED -- compounded, daily-rebalanced, calendar-span CAGR"
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
