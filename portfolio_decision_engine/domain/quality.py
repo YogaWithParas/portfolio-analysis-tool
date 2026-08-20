@@ -254,6 +254,34 @@ class QualityThresholds:
       observations. `0` is accepted and means the floor is effectively
       disabled (an observation count is always `>= 0`, so nothing can
       ever be `< 0`); a negative value is rejected as meaningless.
+    - `min_common_observations`: BUILD_BACKLOG.md ticket 2.9's own new
+      field (see that section, below, for the checks that consume it).
+      The fewest holiday-aware business days the *aligned common window*
+      (the one window every requested ticker shares, not any one
+      ticker's own eligible window) may span before
+      `check_common_window_meets_minimum_observations` FAILs the whole
+      request. Same shared threshold concept TECH_SPEC.md §4 STAGE 3
+      TRANSFORM's own FAILURE CONDITION reuses ("common observations
+      below `min_common_observations`") -- not wired to STAGE 3 by this
+      ticket, only declared and consumed here. Default `60`, mirroring
+      `min_observations_per_asset`'s own default and reasoning -- a
+      placeholder, not derived from a specific research finding. `0` is
+      accepted and disables the floor, identically to
+      `min_observations_per_asset`'s own documented `0` case; a negative
+      value is rejected as meaningless.
+    - `warn_common_window_ratio`: BUILD_BACKLOG.md ticket 2.9's own new
+      field, distinct from `warn_coverage_ratio`/`fail_coverage_ratio`
+      above (those are ticket 2.8's own *per-ticker* fields, measuring a
+      single ticker's coverage against its own eligible window; this is
+      a *whole-request* field measuring the shared aligned common
+      window's business-day span against the full *requested* lookback's
+      own business-day span). `check_common_window_not_materially_
+      shorter_than_requested_lookback` WARNs when that ratio falls below
+      this threshold. Default `0.90`, analogous in spirit to
+      `fail_coverage_ratio`'s own `0.90` default -- a common window under
+      90% of the requested lookback's own business-day span is treated as
+      materially shorter. Constrained to `[0.0, 1.0]` -- see
+      `__post_init__`.
     """
 
     max_gap_days: int = 5
@@ -265,6 +293,8 @@ class QualityThresholds:
     fail_coverage_ratio: float = 0.90
     warn_coverage_ratio: float = 0.95
     min_observations_per_asset: int = 60
+    min_common_observations: int = 60
+    warn_common_window_ratio: float = 0.90
 
     def __post_init__(self) -> None:
         if self.max_gap_days <= 0:
@@ -294,6 +324,16 @@ class QualityThresholds:
             raise ValueError(
                 "min_observations_per_asset must be >= 0, got "
                 f"{self.min_observations_per_asset!r}"
+            )
+        if self.min_common_observations < 0:
+            raise ValueError(
+                "min_common_observations must be >= 0, got "
+                f"{self.min_common_observations!r}"
+            )
+        if not 0.0 <= self.warn_common_window_ratio <= 1.0:
+            raise ValueError(
+                "warn_common_window_ratio must be in [0.0, 1.0], got "
+                f"{self.warn_common_window_ratio!r}"
             )
 
 
@@ -1445,3 +1485,514 @@ def run_coverage_threshold_checks(
         check_minimum_observations_per_asset(report, resolved_thresholds),
     )
     return DataQualityReport(results=results)
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 2.9 -- Date alignment producing an explicit
+# common window, with coverage reported per ticker
+# =============================================================================
+#
+# Acceptance criterion (verbatim): "Alignment never removes an asset;
+# short common windows FAIL or WARN per threshold." This is the last
+# ticket in Phase 2 ("Data layer and the invariant").
+#
+# TECH_SPEC.md §4 STAGE 2 PROCESS: "...align to the common date index...".
+# OUTPUT: "`PriceSet` (aligned panel)...". FAILURE CONDITION (the exact
+# two clauses this section implements): "FAIL: ... aligned common window
+# shorter than `min_common_observations` ... WARN: ... aligned window
+# materially shorter than the requested lookback ...".
+#
+# --- Definitions, precisely -------------------------------------------------
+#
+# "Common window": the date range over which *every* requested ticker has
+# at least one real observation.
+#
+#   common_start = max(TickerCoverage.first_observation across all tickers)
+#   common_end   = min(TickerCoverage.last_observation across all tickers)
+#
+# Computed from ticket 2.7's own `HistoryCoverageReport`/`TickerCoverage`
+# (`first_observation`/`last_observation` per ticker), reused directly --
+# not recomputed from a raw panel (`compute_common_window`, below).
+#
+# Two ways this can come out empty, both represented identically, as
+# `(None, None)`:
+#
+#   1. Any requested ticker has zero observations at all
+#      (`first_observation`/`last_observation` both `None`, ticket 2.7's
+#      own "a ticker with zero observations at all" case). A ticker that
+#      never has any observation can, by definition, never overlap with
+#      anything -- there is no date on which *every* ticker has data, so
+#      the common window across the whole request is vacuously empty,
+#      regardless of what any other ticker's own history looks like.
+#   2. Every ticker has at least one observation, but their histories
+#      simply never coincide (`common_start > common_end` -- e.g. one
+#      ticker's history ends before another's begins).
+#
+# `(None, None)` (rather than, say, a `common_start > common_end` pair
+# left as-is) is the chosen representation for "no overlapping window at
+# all" -- it is unambiguous or comparable (`None` reads immediately as
+# "no such date", never accidentally usable in date arithmetic), and lets
+# every downstream computation below (`PriceSet`'s own row count, the
+# holiday-aware business-day count) treat "empty" as a single, explicit
+# case rather than trusting every caller to separately notice an inverted
+# range.
+#
+# --- "Alignment never removes an asset" -------------------------------------
+#
+# `build_price_set` restricts the row/date index to `[common_start,
+# common_end]` while keeping *every* column `panel` already had -- this is
+# the same "never silently drop a ticker" invariant every prior Phase 2
+# ticket upholds (`domain/quality.py`'s own ticket-2.5 docstring; ticket
+# 2.6's own dedicated proof test for the adapters/quality-registry layer).
+# `panel.loc[...]`/`panel.iloc[0:0]` (used below) both filter *rows* only
+# and never touch `.columns` -- there is no code path in this section that
+# can produce a `PriceSet.panel` with fewer columns than `panel` started
+# with, for any input, including the fully-empty-common-window case.
+#
+# --- `PriceSet`'s aligned panel ----------------------------------------------
+#
+# Every ticker's column is kept, `NaN` where a ticker genuinely has no
+# observation on a given date within `[common_start, common_end]` --
+# those per-date gaps are ticket 2.5's own gap/missing-observation checks'
+# concern, not re-checked here. If the common window is empty, the
+# aligned panel has zero rows but still every ticker's column (`panel.
+# iloc[0:0]` -- an empty-but-column-complete `DataFrame`, never `None`
+# and never missing a column).
+#
+# --- The two FAIL/WARN conditions, and their exact boundaries ---------------
+#
+# Both reuse ticket 2.5/2.7's `CheckStatus`/`CheckResult`/
+# `DataQualityReport` machinery -- no parallel result type is introduced.
+# Both reuse ticket 2.7's `_HOLIDAY_AWARE_TRADING_DAY`/
+# `_NYSEApproximateHolidayCalendar` (that machinery is imported/called
+# directly below, never reimplemented -- see ticket 2.7's own "Revision
+# history on this calendar" design note for why a second implementation
+# would be a real regression risk).
+#
+#   1. `check_common_window_meets_minimum_observations` -- FAIL if the
+#      aligned common window's own holiday-aware business-day count is
+#      *strictly less than* `min_common_observations` (`<`, matching this
+#      module's existing FAIL-only-check convention, e.g.
+#      `check_minimum_observations_per_asset`'s own strict `<`). Exactly
+#      at the threshold is PASS, not FAIL.
+#   2. `check_common_window_not_materially_shorter_than_requested_lookback`
+#      -- WARN if `aligned_window_business_days /
+#      requested_lookback_business_days` is *strictly less than*
+#      `warn_common_window_ratio` (`<`, matching
+#      `check_coverage_ratio_meets_threshold`'s own strict-`<` boundary
+#      convention). `requested_lookback_business_days` is the same
+#      holiday-aware business-day count, applied to the full requested
+#      `[as_of - lookback, as_of]` span (not the narrower common one).
+#      Exactly at the threshold ratio is PASS, not WARN. If the requested
+#      lookback itself spans zero business days (an edge case, e.g. a
+#      same-day `as_of`/zero `lookback` request), the ratio is defined as
+#      `1.0` -- mirroring ticket 2.7's own "zero expected observations"
+#      edge case (`build_history_coverage_report`'s own `window_start >
+#      window_end` guard): a vacuously empty requested window has nothing
+#      left to be "materially shorter" than.
+#
+# Both are single, whole-request checks (like ticket 2.5's
+# `check_cache_not_stale`), not per-ticker ones -- there is one common
+# window for the whole request, not one per ticker. Mirroring
+# `check_cache_not_stale`'s own convention for a whole-request condition:
+# on FAIL/WARN, `affected_tickers` names *every* ticker in the aligned
+# `PriceSet` (never an arbitrary/empty placeholder) -- a too-short common
+# window genuinely constrains every ticker's own downstream return/
+# covariance sample equally, so naming every ticker is the honest reading
+# of "which tickers are affected", exactly as `check_cache_not_stale`
+# reasons for a whole-panel condition. `measured_value` therefore holds a
+# single descriptive entry (not one per ticker), again mirroring
+# `check_cache_not_stale`'s own `{"cache_age_seconds": <float>}` shape.
+#
+# --- Design: NOT folded into `run_registered_checks` or
+#     `run_coverage_threshold_checks` -------------------------------------
+#
+# Neither existing bundler's signature has a way to receive a `PriceSet`
+# (a value these two checks require and which does not exist until
+# `build_price_set` -- itself dependent on a `HistoryCoverageReport` --
+# has already been called). The same reasoning ticket 2.8 gave for not
+# extending `run_registered_checks` applies here: extending an existing,
+# already-reviewed function's contract for a capability only a
+# not-yet-built pipeline-assembly ticket will ever have a real call site
+# for is the less conservative option. A small, new, separate bundler is
+# added instead: `run_common_window_checks`, scoped to exactly these two
+# checks under its own new `COMMON_WINDOW_CHECK_IDS` tuple (deliberately
+# separate from, and never merged into, `REGISTERED_CHECK_IDS` or
+# `COVERAGE_THRESHOLD_CHECK_IDS`). `run_registered_checks`,
+# `run_coverage_threshold_checks`, and every ticket 2.5/2.7/2.8 type
+# remain completely unmodified by this ticket (`QualityThresholds` gains
+# two new fields, per this ticket's own explicit brief -- see that
+# dataclass's docstring/`__post_init__`, above -- but no existing field
+# or check function is altered).
+#
+# --- "Coverage reported per ticker" ------------------------------------------
+#
+# Distinct from ticket 2.7's `TickerCoverage.coverage_ratio` (a ticker's
+# own *eligible* window, not the common window every ticker shares).
+# `CommonWindowCoverage`/`CommonWindowCoverageReport` (below) report, for
+# every ticker, how much of the *common window specifically* that ticker
+# actually has data for -- `observation_count` (that ticker's own
+# non-`NaN` count within the aligned `PriceSet.panel`) and
+# `coverage_ratio` (`observation_count / len(PriceSet.panel)`, the
+# aligned panel's own row count -- deliberately the panel's own existing
+# row index, not a separately re-derived holiday-aware business-day
+# count; mirrors ticket 2.5's own "gap/stale runs measured in panel rows,
+# not calendar days" precedent, and keeps this reporting-only type simple,
+# per this ticket's own "do not over-build this" guidance). A new,
+# small, purely descriptive type -- not reusing `TickerCoverage` directly,
+# since its `coverage_ratio` is defined against a materially different
+# denominator (a ticker's own eligible window vs. the one shared common
+# window); a reader comparing the two ratios for the same ticker is
+# comparing two deliberately different, separately named quantities, not
+# the same field computed twice.
+#
+# If the common window is empty (`len(PriceSet.panel) == 0`),
+# `coverage_ratio` is `1.0` for every ticker -- mirroring ticket 2.7's own
+# "zero expected observations" vacuous-`1.0` convention: an empty window
+# has nothing left for any ticker to be incomplete about. This is a
+# purely descriptive edge case, not a decision -- the FAIL condition that
+# actually flags an empty/too-short common window as a problem is
+# `check_common_window_meets_minimum_observations`, above, which is
+# unaffected by this convention.
+
+CHECK_COMMON_WINDOW_MEETS_MINIMUM_OBSERVATIONS = "common_window_meets_minimum_observations"
+CHECK_COMMON_WINDOW_NOT_MATERIALLY_SHORTER_THAN_LOOKBACK = (
+    "common_window_not_materially_shorter_than_requested_lookback"
+)
+
+COMMON_WINDOW_CHECK_IDS: tuple[str, ...] = (
+    CHECK_COMMON_WINDOW_MEETS_MINIMUM_OBSERVATIONS,
+    CHECK_COMMON_WINDOW_NOT_MATERIALLY_SHORTER_THAN_LOOKBACK,
+)
+
+
+def compute_common_window(report: HistoryCoverageReport) -> tuple[date | None, date | None]:
+    """The intersection window every ticker in `report` has at least one observation in.
+
+    `common_start = max(first_observation across all tickers)`,
+    `common_end = min(last_observation across all tickers)` -- see this
+    section's design notes for the full reasoning. Returns `(None, None)`
+    if `report` names no tickers at all, if any named ticker has zero
+    observations (`first_observation`/`last_observation` both `None`), or
+    if the computed `common_start > common_end` (histories that never
+    coincide) -- every "no overlapping window" case is represented
+    identically, never a crash and never a `common_start > common_end`
+    pair left unresolved.
+    """
+    if not report.tickers:
+        return None, None
+
+    firsts: list[date] = []
+    lasts: list[date] = []
+    for ticker in report.tickers:
+        coverage = report.for_ticker(ticker)
+        if coverage.first_observation is None or coverage.last_observation is None:
+            return None, None
+        firsts.append(coverage.first_observation)
+        lasts.append(coverage.last_observation)
+
+    common_start = max(firsts)
+    common_end = min(lasts)
+    if common_start > common_end:
+        return None, None
+    return common_start, common_end
+
+
+def _holiday_aware_business_day_count(start: date | None, end: date | None) -> int:
+    """Count of holiday-aware business days in `[start, end]` inclusive.
+
+    Reuses `_HOLIDAY_AWARE_TRADING_DAY` (ticket 2.7's own holiday-calendar
+    machinery, imported/called directly -- never reimplemented; see this
+    section's design notes). Returns `0` if either bound is `None` (an
+    empty/undefined window) or if `start > end` (an inverted or
+    zero-length span) -- a documented zero, never a crash.
+    """
+    if start is None or end is None or start > end:
+        return 0
+    return len(pd.bdate_range(start=start, end=end, freq=_HOLIDAY_AWARE_TRADING_DAY))
+
+
+@dataclass(frozen=True)
+class PriceSet:
+    """The aligned price panel -- TECH_SPEC.md §4 STAGE 2 OUTPUT.
+
+    `panel`: the ticker-labelled price panel, restricted to
+    `[common_start, common_end]` inclusive, with *every* originally
+    -requested ticker's column retained -- alignment never removes an
+    asset (see this section's design notes). `NaN` where a ticker
+    genuinely has no observation on a given date within that window.
+
+    `common_start` / `common_end`: the aligned window's own bounds, as
+    computed by `compute_common_window`. Both `None` together if the
+    common window is empty (see `compute_common_window`'s docstring for
+    the two ways that can happen) -- in which case `panel` has zero rows
+    but still every column.
+    """
+
+    panel: pd.DataFrame
+    common_start: date | None
+    common_end: date | None
+
+    def __post_init__(self) -> None:
+        if (self.common_start is None) != (self.common_end is None):
+            raise ValueError(
+                "PriceSet: common_start and common_end must both be None or "
+                f"both be set, got common_start={self.common_start!r}, "
+                f"common_end={self.common_end!r}"
+            )
+        if (
+            self.common_start is not None
+            and self.common_end is not None
+            and self.common_start > self.common_end
+        ):
+            raise ValueError(
+                f"PriceSet: common_start ({self.common_start!r}) is after "
+                f"common_end ({self.common_end!r})"
+            )
+        if self.common_start is None and len(self.panel) != 0:
+            raise ValueError(
+                "PriceSet: common_start/common_end are None (an empty common "
+                f"window) but panel has {len(self.panel)} row(s) -- an empty "
+                "common window must produce a zero-row panel"
+            )
+
+
+def build_price_set(panel: pd.DataFrame, coverage_report: HistoryCoverageReport) -> PriceSet:
+    """Align `panel` to the common date index defined by `coverage_report`.
+
+    TECH_SPEC.md §4 STAGE 2 PROCESS: "align to the common date index."
+    `coverage_report` supplies `first_observation`/`last_observation` per
+    ticker (ticket 2.7) -- `compute_common_window` is used directly here,
+    never a raw-panel recomputation of those bounds.
+
+    If the common window is empty, returns a `PriceSet` whose `panel` is
+    `panel.iloc[0:0]` -- zero rows, every column retained unchanged
+    (`.iloc[0:0]` slices rows only; it can never drop a column). Otherwise
+    returns a `PriceSet` whose `panel` is `panel` filtered to rows whose
+    index falls within `[common_start, common_end]` inclusive -- again,
+    row-only filtering that can never drop a column, satisfying "alignment
+    never removes an asset" for every input, including a ticker with very
+    little or zero data inside the resulting window.
+    """
+    common_start, common_end = compute_common_window(coverage_report)
+
+    if common_start is None or common_end is None:
+        return PriceSet(panel=panel.iloc[0:0], common_start=None, common_end=None)
+
+    start_ts = pd.Timestamp(common_start)
+    end_ts = pd.Timestamp(common_end)
+    aligned = panel.loc[(panel.index >= start_ts) & (panel.index <= end_ts)]
+    return PriceSet(panel=aligned, common_start=common_start, common_end=common_end)
+
+
+def check_common_window_meets_minimum_observations(
+    price_set: PriceSet, thresholds: QualityThresholds
+) -> CheckResult:
+    """FAIL if the aligned common window is shorter than `min_common_observations`.
+
+    TECH_SPEC.md §4 STAGE 2 FAILURE CONDITION: "aligned common window
+    shorter than `min_common_observations`." A whole-request check (see
+    this section's design notes) -- there is one common window for the
+    whole request, not one per ticker.
+
+    `measured_value` holds a single descriptive entry,
+    `{"common_window_business_days": <float>}` -- the aligned window's own
+    holiday-aware business-day count (`0.0` for an empty common window).
+    `threshold` is `float(thresholds.min_common_observations)`. Boundary:
+    `business_days < min_common_observations` -> FAIL; `==` -> PASS
+    (strict `<`, matching this module's existing FAIL-only-check
+    convention). On FAIL, `affected_tickers` names every ticker in
+    `price_set.panel` -- mirroring `check_cache_not_stale`'s own
+    whole-request convention (see this section's design notes for why).
+    """
+    business_days = _holiday_aware_business_day_count(
+        price_set.common_start, price_set.common_end
+    )
+    tickers = tuple(sorted(str(column) for column in price_set.panel.columns))
+    is_fail = business_days < thresholds.min_common_observations
+
+    status = CheckStatus.FAIL if is_fail else CheckStatus.PASS
+    return CheckResult(
+        check_id=CHECK_COMMON_WINDOW_MEETS_MINIMUM_OBSERVATIONS,
+        status=status,
+        measured_value={"common_window_business_days": float(business_days)},
+        threshold=float(thresholds.min_common_observations),
+        affected_tickers=tickers if is_fail else (),
+    )
+
+
+def check_common_window_not_materially_shorter_than_requested_lookback(
+    price_set: PriceSet,
+    as_of: date,
+    lookback: timedelta,
+    thresholds: QualityThresholds,
+) -> CheckResult:
+    """WARN if the aligned common window is materially shorter than the requested lookback.
+
+    TECH_SPEC.md §4 STAGE 2 FAILURE CONDITION: "aligned window materially
+    shorter than the requested lookback." "Materially shorter" is defined
+    here as a ratio -- see this section's design notes for the full
+    reasoning and the zero-requested-business-days edge case. A
+    whole-request check, like the FAIL condition above.
+
+    `measured_value` holds a single descriptive entry,
+    `{"common_window_ratio": <float>}` -- `aligned_window_business_days /
+    requested_lookback_business_days` (or `1.0` if the requested lookback
+    itself spans zero business days). `threshold` is
+    `thresholds.warn_common_window_ratio`. Boundary: `ratio <
+    warn_common_window_ratio` -> WARN; `==` -> PASS (strict `<`, matching
+    `check_coverage_ratio_meets_threshold`'s own boundary convention). On
+    WARN, `affected_tickers` names every ticker in `price_set.panel` --
+    same whole-request convention as the FAIL check above.
+    """
+    common_business_days = _holiday_aware_business_day_count(
+        price_set.common_start, price_set.common_end
+    )
+    requested_start = as_of - lookback
+    requested_business_days = _holiday_aware_business_day_count(requested_start, as_of)
+
+    ratio = (
+        1.0
+        if requested_business_days == 0
+        else common_business_days / requested_business_days
+    )
+
+    tickers = tuple(sorted(str(column) for column in price_set.panel.columns))
+    is_warn = ratio < thresholds.warn_common_window_ratio
+
+    status = CheckStatus.WARN if is_warn else CheckStatus.PASS
+    return CheckResult(
+        check_id=CHECK_COMMON_WINDOW_NOT_MATERIALLY_SHORTER_THAN_LOOKBACK,
+        status=status,
+        measured_value={"common_window_ratio": ratio},
+        threshold=thresholds.warn_common_window_ratio,
+        affected_tickers=tickers if is_warn else (),
+    )
+
+
+def run_common_window_checks(
+    price_set: PriceSet,
+    as_of: date,
+    lookback: timedelta,
+    thresholds: QualityThresholds | None = None,
+) -> DataQualityReport:
+    """Run both ticket 2.9 common-window checks and bundle the results.
+
+    Mirrors `run_registered_checks`/`run_coverage_threshold_checks`'s own
+    "bundle every registered result into one `DataQualityReport`" shape,
+    scoped to exactly `COMMON_WINDOW_CHECK_IDS`'s two checks -- a new,
+    separate bundler (see this section's design notes for why this is not
+    folded into either existing one). Returns a `DataQualityReport` of
+    exactly `len(COMMON_WINDOW_CHECK_IDS)` (two) `CheckResult`s, in that
+    order, always -- a passing check's result is still present, with
+    `status=PASS`.
+
+    `thresholds` defaults to `QualityThresholds()`'s documented defaults
+    if not supplied.
+    """
+    resolved_thresholds = thresholds if thresholds is not None else QualityThresholds()
+
+    results = (
+        check_common_window_meets_minimum_observations(price_set, resolved_thresholds),
+        check_common_window_not_materially_shorter_than_requested_lookback(
+            price_set, as_of, lookback, resolved_thresholds
+        ),
+    )
+    return DataQualityReport(results=results)
+
+
+@dataclass(frozen=True)
+class CommonWindowCoverage:
+    """One ticker's coverage against the shared aligned common window -- ticket 2.9.
+
+    Distinct from ticket 2.7's `TickerCoverage.coverage_ratio` (measured
+    against that ticker's own *eligible* window); this measures the same
+    kind of statistic against the *one shared* common window every
+    ticker in the request was aligned to. See this section's design notes
+    for `coverage_ratio`'s exact denominator and its empty-window edge
+    case.
+
+    - `ticker`: the ticker symbol this record describes.
+    - `observation_count`: count of this ticker's own non-`NaN`
+      observations within the aligned `PriceSet.panel` (`0` if it has
+      none within the common window, or if the common window itself is
+      empty).
+    - `coverage_ratio`: `observation_count / len(PriceSet.panel)` -- the
+      aligned panel's own row count, not a separately re-derived
+      business-day count (see this section's design notes). `1.0` for
+      every ticker when the common window is empty (`len(PriceSet.panel)
+      == 0`) -- a purely descriptive vacuous case, not a decision (the
+      FAIL condition for a too-short/empty common window is
+      `check_common_window_meets_minimum_observations`, above).
+      Constrained to `[0.0, 1.0]` -- see `__post_init__`.
+    """
+
+    ticker: str
+    observation_count: int
+    coverage_ratio: float
+
+    def __post_init__(self) -> None:
+        if self.observation_count < 0:
+            raise ValueError(
+                f"CommonWindowCoverage({self.ticker!r}).observation_count must "
+                f"be >= 0, got {self.observation_count!r}"
+            )
+        if not 0.0 <= self.coverage_ratio <= 1.0:
+            raise ValueError(
+                f"CommonWindowCoverage({self.ticker!r}).coverage_ratio must be "
+                f"in [0.0, 1.0], got {self.coverage_ratio!r}"
+            )
+
+
+@dataclass(frozen=True)
+class CommonWindowCoverageReport:
+    """Every ticker's `CommonWindowCoverage`, bundled -- ticket 2.9.
+
+    `coverage`: `{ticker: CommonWindowCoverage}` for every ticker in the
+    `PriceSet` `build_common_window_coverage_report` was run against --
+    populated for every column, always, mirroring
+    `HistoryCoverageReport`'s own "reported for every ticker" convention.
+    """
+
+    coverage: Mapping[str, CommonWindowCoverage]
+
+    @property
+    def tickers(self) -> tuple[str, ...]:
+        """Every ticker named in this report, sorted."""
+        return tuple(sorted(self.coverage))
+
+    def for_ticker(self, ticker: str) -> CommonWindowCoverage:
+        """The single `CommonWindowCoverage` for `ticker`. Raises `KeyError` if not present."""
+        try:
+            return self.coverage[ticker]
+        except KeyError:
+            raise KeyError(
+                f"no CommonWindowCoverage for ticker={ticker!r} in this "
+                "CommonWindowCoverageReport"
+            ) from None
+
+
+def build_common_window_coverage_report(price_set: PriceSet) -> CommonWindowCoverageReport:
+    """Build one `CommonWindowCoverage` per column in `price_set.panel`.
+
+    See this section's design notes and `CommonWindowCoverage`'s own
+    docstring for the exact `coverage_ratio` formula and its
+    empty-common-window edge case. Iterates tickers in sorted order
+    (this module's established convention), and returns exactly one
+    `CommonWindowCoverage` per panel column, always -- including a ticker
+    with full coverage and one with zero or sparse coverage within the
+    window alike.
+    """
+    total_rows = len(price_set.panel)
+    coverage: dict[str, CommonWindowCoverage] = {}
+
+    for ticker in sorted(str(column) for column in price_set.panel.columns):
+        observation_count = int(price_set.panel[ticker].notna().sum())
+        ratio = 1.0 if total_rows == 0 else observation_count / total_rows
+        coverage[ticker] = CommonWindowCoverage(
+            ticker=ticker,
+            observation_count=observation_count,
+            coverage_ratio=ratio,
+        )
+
+    return CommonWindowCoverageReport(coverage=coverage)
