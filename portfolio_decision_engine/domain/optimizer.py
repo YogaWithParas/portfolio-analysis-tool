@@ -173,6 +173,72 @@ difference the new parameter introduces. `merged_position_bounds` reads
 bounds exclusively from `MandateRule.bound_contribution` (ticket 3.1) —
 see `domain/mandate.py`'s own docstring for why no second, parallel bounds
 representation exists.
+
+=============================================================================
+BUILD_BACKLOG.md ticket 3.6 addendum — post-solve constraint verification
+=============================================================================
+
+Everything above this point (tickets 3.4 and 3.5) is unmodified by this
+addendum. Ticket 3.5 wires a `MandateSpec`'s bounds into the solve itself,
+via `bounds=` handed to `scipy.optimize.minimize` — but nothing before this
+addendum re-checks, after the solve completes, that the returned weights
+genuinely satisfy that same `MandateSpec`'s rules using the actual
+rule-evaluation logic. Ticket 3.4's own non-convergence checks (`.success`,
+non-finite weights, `sum(w)` deviation — all unmodified above) are a check
+on whether SLSQP itself produced a usable *number*; they are not a
+re-verification of the solution against the mandate rules it was supposed
+to satisfy. This addendum is exactly that re-check — TECH_SPEC.md §4
+STAGE 6's own PROCESS row: "verify the solution against its own
+constraints after solving."
+
+--- Design: reuse ticket 3.3's own evaluate_mandate, never reimplement ----
+
+`verify_solution` below calls `domain/mandate.py`'s `evaluate_mandate`
+(ticket 3.3, unmodified) — the identical evaluation logic `CHECK_MANDATE`
+itself will use — rather than re-deriving PASS/BREACH from `MandateRule`
+fields independently. This is TECH_SPEC.md §3.3's "one definition ...
+cannot drift apart" property, reinforced one level further than ticket
+3.5's own bounds-construction proof: the same `MandateRule.evaluate` that
+will later drive `CHECK_MANDATE`'s own compliance report is now also what
+`OPTIMIZE` uses to verify its own output.
+
+--- Design: constraint_tolerance separates solver noise from genuine breach
+
+`MandateRule.evaluate` (ticket 3.1, unmodified) uses strict `>`/`<`
+comparisons with no tolerance parameter, by design — `CHECK_MANDATE`'s own
+compliance evaluation of a human-supplied portfolio must stay exact. But
+SLSQP's own solved weights carry small floating-point imprecision even
+when they genuinely satisfy their box bounds (e.g. a weight of
+`0.250000001` for a `0.25` cap is solver noise, not a real mandate
+violation). `verify_solution` does not touch `MandateRule.evaluate` or
+`RuleEvaluation` to add a tolerance parameter to them — instead it reads
+`ComplianceReport`'s already-reported `measured_value`/`limit` numbers per
+breached rule (ticket 3.3's own output, unmodified) and computes its own
+tolerance-aware verdict on top: `excess = abs(measured - limit)` for every
+ticker `evaluate_mandate` already named as `affected_tickers` on a
+`RuleStatus.BREACH` evaluation. `abs(measured - limit)` is exactly the
+magnitude of the boundary crossing regardless of which side (upper or
+lower bound) was breached, since `evaluate_mandate` already determined
+*that* a breach occurred — `verify_solution` only decides whether that
+already-detected breach is large enough to matter. `excess` at or below
+`constraint_tolerance` (default `1e-6`, mirroring ticket 3.4's own
+`_MAX_TOLERATED_WEIGHT_SUM_CORRECTION` precedent for "how much solver
+numerical slack is acceptable") is solver noise, treated as compliant for
+this purpose; `excess` strictly greater than `constraint_tolerance` is a
+genuine violation and raises `PostSolveConstraintViolationError`.
+
+--- Design: wired inside optimize_portfolio, before it returns -----------
+
+AC-6's own wording — "a solution violating its own constraints raises
+**rather than returning**" — means this check happens *inside*
+`optimize_portfolio` itself, immediately before it returns, whenever a
+`mandate` was supplied (mirroring ticket 3.4's own "never silently accept
+a non-converged solution" precedent, applied one level higher: checking
+the mandate's actual rules rather than just the solver's raw numerics).
+When `mandate is None`, `verify_solution` is never called — there is
+nothing to verify — leaving ticket 3.4's original `mandate=None` behavior
+byte-for-byte unchanged, exactly as ticket 3.5's own addendum already
+preserved it.
 """
 
 from __future__ import annotations
@@ -191,7 +257,12 @@ from portfolio_decision_engine.domain.analytics import (
     portfolio_volatility,
     sharpe_ratio,
 )
-from portfolio_decision_engine.domain.mandate import MandateSpec, merged_position_bounds
+from portfolio_decision_engine.domain.mandate import (
+    MandateSpec,
+    RuleStatus,
+    evaluate_mandate,
+    merged_position_bounds,
+)
 from portfolio_decision_engine.domain.portfolio import UniverseMismatch, Weights
 
 # See this module's "Design: degenerate mid-solve candidates are penalised,
@@ -204,6 +275,14 @@ _DEGENERATE_OBJECTIVE_PENALTY = 1e10
 # slack around its own declared equality constraint, before treating the
 # deviation as a genuine solver problem instead.
 _MAX_TOLERATED_WEIGHT_SUM_CORRECTION = 1e-6
+
+# See this module's "BUILD_BACKLOG.md ticket 3.6 addendum" docstring
+# section above, "Design: constraint_tolerance separates solver noise from
+# genuine breach". The default maximum |measured - limit| excess
+# `verify_solution` is willing to treat as SLSQP's own floating-point
+# imprecision around a bound it genuinely satisfies, rather than a real
+# mandate violation.
+_POST_SOLVE_CONSTRAINT_TOLERANCE = 1e-6
 
 
 class Objective(Enum):
@@ -240,6 +319,30 @@ class OptimizerNonConvergenceError(ValueError):
     later ticket's (3.7b) general infeasibility reporting over a real
     `MandateSpec`-derived constraint set, not this ticket's fixed,
     always-feasible-for-n>=1 long-only/fully-invested region.
+    """
+
+
+class PostSolveConstraintViolationError(ValueError):
+    """Raised when `verify_solution` finds a genuine mandate breach beyond `constraint_tolerance`.
+
+    See this module's docstring, "BUILD_BACKLOG.md ticket 3.6 addendum",
+    for the full design reasoning. Distinct from
+    `OptimizerNonConvergenceError`: that exception describes SLSQP's own
+    reported numerics being unusable; this one describes a solution SLSQP
+    reported as usable (converged, finite, sum-to-one) that nonetheless
+    fails to satisfy the actual `MandateSpec` rules it was constrained
+    against, once solver floating-point noise is accounted for. Also
+    deliberately not one of TECH_SPEC.md §9's five named domain exceptions,
+    for the same reasoning `OptimizerNonConvergenceError` documents above
+    — `MandateInfeasible` belongs to ticket 3.7b's later, general
+    solver-infeasibility reporting, not this narrower post-solve re-check
+    of a solution the solver already reported as successful.
+
+    The message names every genuinely-violated `(rule_id, ticker)` pair
+    together with its `measured` value, the rule's `limit`, and the
+    `excess` beyond `constraint_tolerance` — mirroring `RuleEvaluation`'s
+    own `affected_tickers`/`measured_value` shape, so the error names
+    specifics rather than merely "something's wrong".
     """
 
 
@@ -338,6 +441,69 @@ def _negative_sharpe_objective(
     return -sharpe.value
 
 
+def verify_solution(
+    weights: Weights,
+    mandate: MandateSpec,
+    constraint_tolerance: float = _POST_SOLVE_CONSTRAINT_TOLERANCE,
+) -> None:
+    """Re-verify `weights` against `mandate`'s own rules — TECH_SPEC.md §4 STAGE 6's PROCESS.
+
+    "verify the solution against its own constraints after solving." See
+    this module's docstring, "BUILD_BACKLOG.md ticket 3.6 addendum", for
+    the full design reasoning.
+
+    Calls `domain/mandate.py`'s `evaluate_mandate(mandate, weights)`
+    (ticket 3.3, unmodified) — the identical evaluation logic
+    `CHECK_MANDATE` itself uses — never a second, independent
+    reimplementation of rule evaluation. For every `RuleEvaluation` in the
+    resulting `ComplianceReport` whose `status` is `RuleStatus.BREACH`,
+    and for every ticker that evaluation names in `affected_tickers`,
+    computes `excess = abs(measured_value[ticker] - limit)` directly from
+    that `RuleEvaluation`'s own already-reported numbers (`abs` is exact
+    here regardless of whether the breach is an upper- or lower-bound
+    crossing, since `evaluate_mandate` already determined that a crossing
+    occurred — this function only decides whether it is large enough to
+    matter).
+
+    A ticker whose `excess` is `<= constraint_tolerance` is treated as
+    solver floating-point noise around a bound it genuinely satisfies, not
+    a real violation. A ticker whose `excess` is `> constraint_tolerance`
+    is a genuine violation: raises `PostSolveConstraintViolationError`
+    naming every such `(rule_id, ticker, measured, limit, excess)` tuple
+    found, across all rules, in one call (never raising on only the first
+    one found and silently leaving others unreported).
+
+    Returns `None` (no exception) if every breach `evaluate_mandate`
+    reports, if any, is within `constraint_tolerance` — including the
+    trivial case where `mandate` reports zero breaches at all.
+    """
+    report = evaluate_mandate(mandate, weights)
+
+    genuine_violations: list[tuple[str, str, float, float, float]] = []
+    for evaluation in report.evaluations:
+        if evaluation.status is RuleStatus.PASS:
+            continue
+        for ticker in evaluation.affected_tickers:
+            measured = evaluation.measured_value[ticker]
+            excess = abs(measured - evaluation.limit)
+            if excess > constraint_tolerance:
+                genuine_violations.append(
+                    (evaluation.rule_id, ticker, measured, evaluation.limit, excess)
+                )
+
+    if genuine_violations:
+        details = "; ".join(
+            f"rule={rule_id!r} ticker={ticker!r} measured={measured!r} "
+            f"limit={limit!r} excess={excess!r}"
+            for rule_id, ticker, measured, limit, excess in genuine_violations
+        )
+        raise PostSolveConstraintViolationError(
+            f"post-solve verification failed for mandate={mandate.mandate_id!r}: "
+            f"{len(genuine_violations)} rule breach(es) exceed "
+            f"constraint_tolerance={constraint_tolerance!r}: {details}"
+        )
+
+
 def optimize_portfolio(
     mu: ExpectedReturns,
     sigma: CovarianceMatrix,
@@ -382,7 +548,15 @@ def optimize_portfolio(
     "Design: never silently accept a non-converged solution". Raises
     `domain/mandate.py`'s `InvertedPositionBoundError` if `mandate` is
     supplied and its rules merge to an inverted per-ticker bound — see
-    `merged_position_bounds`'s own docstring.
+    `merged_position_bounds`'s own docstring. When `mandate` is supplied,
+    also calls `verify_solution` on the final renormalized weights before
+    returning, and raises `PostSolveConstraintViolationError` if that
+    re-check finds a genuine mandate breach beyond
+    `_POST_SOLVE_CONSTRAINT_TOLERANCE` — see this module's docstring,
+    "BUILD_BACKLOG.md ticket 3.6 addendum", and `verify_solution`'s own
+    docstring. When `mandate is None`, `verify_solution` is never called —
+    AC-6 (MVP_SPEC.md) applies to a solution constrained against a
+    `MandateSpec`; there is nothing to verify otherwise.
 
     Otherwise returns an `OptimizationResult` whose `.weights` have been
     uniformly, boundedly renormalized to sum to exactly 1.0 — see this
@@ -465,6 +639,14 @@ def optimize_portfolio(
     weights = Weights.for_universe(
         tickers, dict(zip(tickers, (float(w) for w in normalized_weights), strict=True))
     )
+
+    # BUILD_BACKLOG.md ticket 3.6 addendum, AC-6: verify the solution
+    # against its own constraints after solving, before returning it. See
+    # this module's docstring, "BUILD_BACKLOG.md ticket 3.6 addendum" and
+    # "Design: wired inside optimize_portfolio, before it returns". Never
+    # called when mandate is None -- nothing to verify.
+    if mandate is not None:
+        verify_solution(weights, mandate)
 
     diagnostics = SolveDiagnostics(
         converged=bool(result.success),

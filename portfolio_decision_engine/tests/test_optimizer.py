@@ -47,11 +47,20 @@ from portfolio_decision_engine.domain.analytics import (
     portfolio_volatility,
     sharpe_ratio,
 )
-from portfolio_decision_engine.domain.mandate import MandateRule, MandateSpec, RuleType
+from portfolio_decision_engine.domain.mandate import (
+    ComplianceReport,
+    MandateRule,
+    MandateSpec,
+    RuleEvaluation,
+    RuleStatus,
+    RuleType,
+)
 from portfolio_decision_engine.domain.optimizer import (
     Objective,
     OptimizerNonConvergenceError,
+    PostSolveConstraintViolationError,
     optimize_portfolio,
+    verify_solution,
 )
 from portfolio_decision_engine.domain.portfolio import UniverseMismatch, Weights
 
@@ -684,3 +693,216 @@ def test_optimize_portfolio_bounds_are_built_from_merged_position_bounds_not_a_s
     expected_bounds = [expected_bounds_by_ticker[ticker] for ticker in tickers]
 
     assert captured_kwargs["bounds"] == expected_bounds
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.6 -- post-solve constraint verification
+# =============================================================================
+#
+# Acceptance criterion (verbatim, AC-6): "A solution violating its own
+# constraints raises rather than returning."
+
+
+def test_verify_solution_raises_for_a_hand_built_solution_that_genuinely_violates_its_mandate() -> (
+    None
+):
+    """AC-6's own core witness: a hand-built `Weights` genuinely breaching a wildcard MAX_POSITION
+    rule by a real, non-trivial margin (excess 0.15, far beyond any solver-noise tolerance)
+    raises `PostSolveConstraintViolationError` naming the violated rule.
+    """
+    mandate = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION", type=RuleType.POSITION_UPPER_BOUND, limit=0.25, applies_to="*"
+            ),
+        ),
+    )
+    # A=0.40 breaches the 0.25 wildcard cap by 0.15 -- a real violation, not solver noise.
+    weights = Weights.for_universe(("A", "B"), {"A": 0.40, "B": 0.60})
+
+    with pytest.raises(PostSolveConstraintViolationError, match="MAX_POSITION"):
+        verify_solution(weights, mandate)
+
+
+def test_verify_solution_does_not_raise_for_a_solution_that_satisfies_every_rule_exactly() -> None:
+    """A solution satisfying every mandate rule exactly: verification passes silently."""
+    mandate = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION", type=RuleType.POSITION_UPPER_BOUND, limit=0.50, applies_to="*"
+            ),
+            MandateRule(
+                id="MIN_POSITION", type=RuleType.POSITION_LOWER_BOUND, limit=0.00, applies_to="*"
+            ),
+        ),
+    )
+    weights = Weights.for_universe(("A", "B", "C"), {"A": 0.20, "B": 0.30, "C": 0.50})
+
+    verify_solution(weights, mandate)  # must not raise
+
+
+def test_verify_solution_treats_an_excess_within_constraint_tolerance_as_compliant() -> None:
+    """A weight exceeding its bound by less than `constraint_tolerance` is solver noise, not a
+    genuine violation -- proving the tolerance genuinely does something and is not decorative.
+    """
+    mandate = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_A", type=RuleType.POSITION_UPPER_BOUND, limit=0.25, applies_to="A"
+            ),
+        ),
+    )
+    tolerance = 1e-6
+    excess = 5e-7  # strictly smaller than tolerance
+    assert excess < tolerance
+    a_weight = 0.25 + excess
+    weights = Weights.for_universe(("A", "B"), {"A": a_weight, "B": 1.0 - a_weight})
+
+    verify_solution(weights, mandate, constraint_tolerance=tolerance)  # must not raise
+
+
+def test_verify_solution_raises_for_an_excess_just_beyond_constraint_tolerance() -> None:
+    """A weight exceeding its bound by more than `constraint_tolerance` genuinely raises --
+    proving the tolerance boundary itself is precise, not accidentally permissive.
+    """
+    mandate = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_A", type=RuleType.POSITION_UPPER_BOUND, limit=0.25, applies_to="A"
+            ),
+        ),
+    )
+    tolerance = 1e-6
+    excess = 2e-6  # strictly larger than tolerance
+    assert excess > tolerance
+    a_weight = 0.25 + excess
+    weights = Weights.for_universe(("A", "B"), {"A": a_weight, "B": 1.0 - a_weight})
+
+    with pytest.raises(PostSolveConstraintViolationError, match="MAX_A"):
+        verify_solution(weights, mandate, constraint_tolerance=tolerance)
+
+
+def test_optimize_portfolio_with_a_real_binding_mandate_passes_its_own_post_solve_verification() -> (  # noqa: E501
+    None
+):
+    """End-to-end: a real `optimize_portfolio(...)` call whose mandate bounds are actually binding
+    at the solution (mirrors ticket 3.5's own end-to-end scenario) returns weights that pass
+    `verify_solution` without raising -- proving wiring the check into the real solve path does
+    not spuriously break a genuinely converged, mandate-respecting solve.
+    """
+    from portfolio_decision_engine.adapters.mandates import load_mandate
+
+    tickers = ("A", "B", "C", "D")
+    a, b, c, d = Fraction(1, 100), Fraction(1, 50), Fraction(3, 100), Fraction(1, 25)
+    frame = pd.DataFrame(
+        {
+            "A": [float(a), 0.0, 0.0, 0.0],
+            "B": [0.0, float(b), 0.0, 0.0],
+            "C": [0.0, 0.0, float(c), 0.0],
+            "D": [0.0, 0.0, 0.0, float(d)],
+        },
+        index=list(tickers),
+    )
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.10, "B": 0.08, "C": 0.06, "D": 0.04})
+
+    mandate = load_mandate("balanced-mandate-v1")
+
+    result = optimize_portfolio(
+        mu=mu,
+        sigma=sigma,
+        objective=Objective.MIN_VOLATILITY,
+        risk_free_rate=0.0,
+        universe=tickers,
+        mandate=mandate,
+    )
+
+    # optimize_portfolio itself already called verify_solution internally and did not raise
+    # (otherwise this call above would have raised) -- this explicit second call proves the
+    # returned weights genuinely pass the same check, independent of that internal wiring.
+    verify_solution(result.weights, mandate)
+
+
+def test_optimize_portfolio_with_mandate_none_never_calls_verify_solution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`optimize_portfolio(mandate=None)` is completely unaffected by this ticket's change.
+
+    `optimizer.verify_solution` is monkeypatched to unconditionally raise
+    `PostSolveConstraintViolationError` -- if `optimize_portfolio` called it even once when
+    `mandate is None`, this test would fail. It does not fail, proving the call is genuinely
+    skipped, not merely absent from a manual code read.
+    """
+
+    def _always_raise(*args: object, **kwargs: object) -> None:
+        raise PostSolveConstraintViolationError("verify_solution should not have been called")
+
+    monkeypatch.setattr(optimizer, "verify_solution", _always_raise)
+
+    tickers = ("A", "B")
+    frame = pd.DataFrame({"A": [0.04, 0.01], "B": [0.01, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+
+    result = optimize_portfolio(
+        mu=mu,
+        sigma=sigma,
+        objective=Objective.MIN_VOLATILITY,
+        risk_free_rate=0.0,
+        universe=tickers,
+    )
+
+    assert result.weights["A"] == pytest.approx(0.25, abs=1e-4)
+    assert result.weights["B"] == pytest.approx(0.75, abs=1e-4)
+
+
+def test_verify_solution_reads_from_evaluate_mandates_own_report_not_an_independent_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`verify_solution`'s violation decision comes from `evaluate_mandate`'s own
+    `ComplianceReport.measured_value`/`.limit` numbers, not from a second, independent rule
+    evaluation over the raw weights.
+
+    Monkeypatches `optimizer.evaluate_mandate` to return a fabricated `ComplianceReport` whose
+    numbers disagree with the real weights passed in: the real weights are fully compliant (both
+    <= the mandate's own limit), but the fabricated report claims a breach with a large excess.
+    `verify_solution` raises based on the fabricated report's own numbers -- proving it genuinely
+    delegates to `evaluate_mandate`'s output rather than recomputing rule evaluation itself from
+    `weights` directly (an independent reimplementation would have found no violation here, since
+    the real weights are compliant).
+    """
+    mandate = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_A", type=RuleType.POSITION_UPPER_BOUND, limit=0.25, applies_to="A"
+            ),
+        ),
+    )
+    # The real weights are fully compliant: 0.20 <= 0.25.
+    weights = Weights.for_universe(("A", "B"), {"A": 0.20, "B": 0.80})
+
+    fabricated_evaluation = RuleEvaluation(
+        rule_id="MAX_A",
+        status=RuleStatus.BREACH,
+        measured_value={"A": 10.0},  # disagrees with the real weights (0.20)
+        limit=0.25,
+        affected_tickers=("A",),
+    )
+    fabricated_report = ComplianceReport(
+        mandate_id="test-mandate",
+        rule_digest="fabricated-digest-for-test",
+        evaluations=(fabricated_evaluation,),
+    )
+
+    def _fake_evaluate_mandate(spec: MandateSpec, w: Weights) -> ComplianceReport:
+        return fabricated_report
+
+    monkeypatch.setattr(optimizer, "evaluate_mandate", _fake_evaluate_mandate)
+
+    with pytest.raises(PostSolveConstraintViolationError, match=r"measured=10\.0"):
+        verify_solution(weights, mandate)
