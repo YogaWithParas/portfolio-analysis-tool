@@ -20,9 +20,12 @@ import dataclasses
 
 import pytest
 
+from portfolio_decision_engine.adapters.mandates import load_mandate
 from portfolio_decision_engine.domain.mandate import (
     WILDCARD_SCOPE,
     ComplianceReport,
+    ContradictionClass,
+    ContradictionFinding,
     InvertedPositionBoundError,
     MalformedMandateConfigError,
     MandateRule,
@@ -31,10 +34,12 @@ from portfolio_decision_engine.domain.mandate import (
     RuleStatus,
     RuleTickerNotFound,
     RuleType,
+    _merge_one_ticker,
     evaluate_mandate,
     mandate_rule_digest,
     mandate_spec_from_mapping,
     merged_position_bounds,
+    scan_for_contradictions,
 )
 from portfolio_decision_engine.domain.portfolio import Weights
 
@@ -1241,3 +1246,368 @@ def test_merged_bounds_derives_exclusively_from_bound_contribution_no_second_rep
 
     assert merged_position_bounds(spec, universe) == hand_merged
     assert hand_merged == {"AAPL": (0.05, 0.30), "MSFT": (0.05, 0.30)}
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.7a -- scan_for_contradictions
+# =============================================================================
+#
+# Acceptance criterion (verbatim, first sentence of AC-8 only -- ticket
+# 3.7a's own scope): "A mandate that is contradictory within the supported
+# rule grammar is reported as infeasible naming the contradicting rules."
+# This ticket's own row: "Each of the three classes is detected and the
+# specific rule ids are named."
+
+
+def test_scan_detects_inverted_bounds_and_names_both_contradicting_rules() -> None:
+    """MAX_X=0.10 and MIN_X=0.20, both applies_to="X" -- merged (lower=0.20 > upper=0.10).
+
+    Hand check: X's only lower contribution is MIN_X's 0.20; X's only upper contribution
+    is MAX_X's 0.10. 0.20 > 0.10, so this is an inverted bound naming exactly {MAX_X, MIN_X}.
+    Ticker Y is named by no rule at all, so it merges to the implicit (0.0, 1.0) box and
+    produces no finding.
+    """
+    spec = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(id="MAX_X", type=RuleType.POSITION_UPPER_BOUND, limit=0.10, applies_to="X"),
+            MandateRule(id="MIN_X", type=RuleType.POSITION_LOWER_BOUND, limit=0.20, applies_to="X"),
+        ),
+    )
+
+    findings = scan_for_contradictions(spec, ("X", "Y"))
+
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.contradiction_class is ContradictionClass.INVERTED_BOUNDS
+    assert finding.ticker == "X"
+    assert finding.rule_ids == ("MAX_X", "MIN_X")
+    assert finding.computed_sum is None
+
+
+def test_scan_inverted_bounds_names_every_tied_rule_never_arbitrarily_one() -> None:
+    """Two independent MAX_X rules both tie at limit=0.10, contradicted by MIN_X=0.20.
+
+    Hand check: X's upper contributions are (MAX_X_A, 0.10) and (MAX_X_B, 0.10) -- both tie
+    for the tightest (minimum) upper value, so BOTH must be named, never just one. X's only
+    lower contribution is MIN_X's 0.20. 0.20 > 0.10, so rule_ids is the union of all three:
+    {MAX_X_A, MAX_X_B, MIN_X}, sorted. Ticker Y is named by no rule, so it merges to the
+    implicit (0.0, 1.0) box -- included so Sigma(upper) = 0.10 + 1.0 = 1.10 does not itself
+    fall below 1.0 and trigger an unrelated second finding; this test isolates class 1 alone.
+    """
+    spec = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_X_A", type=RuleType.POSITION_UPPER_BOUND, limit=0.10, applies_to="X"
+            ),
+            MandateRule(
+                id="MAX_X_B", type=RuleType.POSITION_UPPER_BOUND, limit=0.10, applies_to="X"
+            ),
+            MandateRule(id="MIN_X", type=RuleType.POSITION_LOWER_BOUND, limit=0.20, applies_to="X"),
+        ),
+    )
+
+    findings = scan_for_contradictions(spec, ("X", "Y"))
+
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.contradiction_class is ContradictionClass.INVERTED_BOUNDS
+    # Explicit, unmistakable: every tied rule is present, none silently dropped.
+    assert "MAX_X_A" in finding.rule_ids
+    assert "MAX_X_B" in finding.rule_ids
+    assert "MIN_X" in finding.rule_ids
+    assert finding.rule_ids == ("MAX_X_A", "MAX_X_B", "MIN_X")
+
+
+def test_scan_detects_sum_of_lower_bounds_exceeding_one() -> None:
+    """A wildcard MIN_POSITION=0.30 over a 4-ticker universe: 4 * 0.30 = 1.20 > 1.0.
+
+    Hand check: every ticker's merged lower bound is 0.30 (the only rule constraining
+    lower), summing to 1.20 across 4 tickers -- even holding every ticker at its floor
+    over-allocates the portfolio by 0.20. No MAX rule exists, so every ticker's merged
+    upper defaults to 1.0 (sum 4.0, not < 1.0) -- and 0.30 <= 1.0 for every ticker, so no
+    inverted-bounds finding fires either. Only the SUM_OF_LOWER_BOUNDS_EXCEEDS_ONE class
+    fires, naming the single contributing rule.
+    """
+    spec = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MIN_POSITION", type=RuleType.POSITION_LOWER_BOUND, limit=0.30, applies_to="*"
+            ),
+        ),
+    )
+    universe = ("A", "B", "C", "D")
+
+    findings = scan_for_contradictions(spec, universe)
+
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.contradiction_class is ContradictionClass.SUM_OF_LOWER_BOUNDS_EXCEEDS_ONE
+    assert finding.rule_ids == ("MIN_POSITION",)
+    assert finding.ticker is None
+    assert finding.computed_sum == pytest.approx(1.20)
+
+
+def test_scan_detects_sum_of_upper_bounds_below_one() -> None:
+    """A wildcard MAX_POSITION=0.20 over a 4-ticker universe: 4 * 0.20 = 0.80 < 1.0.
+
+    Hand check: every ticker's merged upper bound is 0.20 (the only rule constraining
+    upper), summing to 0.80 across 4 tickers -- even holding every ticker at its ceiling
+    cannot reach full investment. No MIN rule exists, so every ticker's merged lower
+    defaults to 0.0 (sum 0.0, not > 1.0), and 0.0 <= 0.20 for every ticker, so no
+    inverted-bounds finding fires either. Only the SUM_OF_UPPER_BOUNDS_BELOW_ONE class
+    fires, naming the single contributing rule.
+    """
+    spec = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION", type=RuleType.POSITION_UPPER_BOUND, limit=0.20, applies_to="*"
+            ),
+        ),
+    )
+    universe = ("A", "B", "C", "D")
+
+    findings = scan_for_contradictions(spec, universe)
+
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.contradiction_class is ContradictionClass.SUM_OF_UPPER_BOUNDS_BELOW_ONE
+    assert finding.rule_ids == ("MAX_POSITION",)
+    assert finding.ticker is None
+    assert finding.computed_sum == pytest.approx(0.80)
+
+
+def test_scan_finds_nothing_for_the_real_balanced_mandate_v1_over_a_four_ticker_universe() -> None:
+    """The real, committed `config/mandates.yaml` `balanced-mandate-v1`, loaded via
+    `adapters/mandates.py`'s `load_mandate` -- not reconstructed by hand -- produces zero
+    findings over a 4-ticker universe.
+
+    Hand check: MAX_POSITION=0.25 wildcard, MIN_POSITION=0.00 wildcard. Every ticker
+    merges to (0.00, 0.25) -- never inverted. Sigma(lower) = 4 * 0.00 = 0.00, not > 1.0.
+    Sigma(upper) = 4 * 0.25 = 1.00, which is NOT < 1.0 (the boundary itself is not a
+    contradiction -- holding every ticker at exactly its 25% ceiling reaches exactly full
+    investment). This proves the scan does not false-positive on a legitimate mandate.
+    """
+    spec = load_mandate("balanced-mandate-v1")
+    universe = ("AAPL", "GOOG", "MSFT", "TSLA")
+
+    findings = scan_for_contradictions(spec, universe)
+
+    assert findings == ()
+
+
+def test_scan_reports_every_simultaneous_finding_never_dropping_any() -> None:
+    """A MandateSpec that trips BOTH class 1 (for one ticker) and class 2 (portfolio-wide)
+    at once -- confirms every finding is reported, none silently dropped in favour of another.
+
+    Hand check, universe ("A", "B", "C", "D"): wildcard MIN_POSITION=0.30 applies to every
+    ticker; MAX_D=0.10 applies only to D.
+      - Ticker D: lower=0.30 (MIN_POSITION), upper=0.10 (MAX_D) -> 0.30 > 0.10, an inverted
+        bound naming {MAX_D, MIN_POSITION}.
+      - Sigma(lower) = 0.30 * 4 = 1.20 > 1.0, naming {MIN_POSITION} (the only rule that ever
+        wins the lower side, for every ticker including D).
+      - Sigma(upper) = 1.0 + 1.0 + 1.0 (A, B, C default) + 0.10 (D) = 3.10, not < 1.0 -- no
+        third finding.
+    Exactly two findings, both present, in this order (class 1 before the sum classes).
+    """
+    spec = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MIN_POSITION", type=RuleType.POSITION_LOWER_BOUND, limit=0.30, applies_to="*"
+            ),
+            MandateRule(id="MAX_D", type=RuleType.POSITION_UPPER_BOUND, limit=0.10, applies_to="D"),
+        ),
+    )
+    universe = ("A", "B", "C", "D")
+
+    findings = scan_for_contradictions(spec, universe)
+
+    assert len(findings) == 2
+
+    inverted = [f for f in findings if f.contradiction_class is ContradictionClass.INVERTED_BOUNDS]
+    assert len(inverted) == 1
+    assert inverted[0].ticker == "D"
+    assert inverted[0].rule_ids == ("MAX_D", "MIN_POSITION")
+
+    lower_sum = [
+        f
+        for f in findings
+        if f.contradiction_class is ContradictionClass.SUM_OF_LOWER_BOUNDS_EXCEEDS_ONE
+    ]
+    assert len(lower_sum) == 1
+    assert lower_sum[0].rule_ids == ("MIN_POSITION",)
+    assert lower_sum[0].computed_sum == pytest.approx(1.20)
+
+    upper_sum = [
+        f
+        for f in findings
+        if f.contradiction_class is ContradictionClass.SUM_OF_UPPER_BOUNDS_BELOW_ONE
+    ]
+    assert upper_sum == []
+
+
+def test_scan_over_an_empty_universe_finds_nothing() -> None:
+    """An empty universe has no ticker to sum over -- vacuously zero findings, not a false
+    Sigma(upper bounds) < 1.0 positive from summing across nothing."""
+    spec = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION", type=RuleType.POSITION_UPPER_BOUND, limit=0.20, applies_to="*"
+            ),
+        ),
+    )
+
+    assert scan_for_contradictions(spec, ()) == ()
+
+
+def test_contradiction_finding_rejects_empty_rule_ids() -> None:
+    """AC-8 requires every finding to name the contradicting rule(s) -- a finding with no
+    rule id at all is rejected at construction, never silently accepted."""
+    with pytest.raises(ValueError, match="rule_ids must not be"):
+        ContradictionFinding(
+            contradiction_class=ContradictionClass.INVERTED_BOUNDS,
+            description="test",
+            rule_ids=(),
+            ticker="X",
+        )
+
+
+def test_contradiction_finding_rejects_duplicate_rule_ids() -> None:
+    with pytest.raises(ValueError, match="duplicate"):
+        ContradictionFinding(
+            contradiction_class=ContradictionClass.INVERTED_BOUNDS,
+            description="test",
+            rule_ids=("A", "A"),
+            ticker="X",
+        )
+
+
+def test_contradiction_finding_rejects_unsorted_rule_ids() -> None:
+    with pytest.raises(ValueError, match="must be sorted"):
+        ContradictionFinding(
+            contradiction_class=ContradictionClass.INVERTED_BOUNDS,
+            description="test",
+            rule_ids=("B", "A"),
+            ticker="X",
+        )
+
+
+def test_contradiction_finding_rejects_empty_description() -> None:
+    with pytest.raises(ValueError, match="description must be non-empty"):
+        ContradictionFinding(
+            contradiction_class=ContradictionClass.INVERTED_BOUNDS,
+            description="   ",
+            rule_ids=("A",),
+            ticker="X",
+        )
+
+
+def test_contradiction_finding_inverted_bounds_requires_a_ticker() -> None:
+    with pytest.raises(ValueError, match="must name a ticker"):
+        ContradictionFinding(
+            contradiction_class=ContradictionClass.INVERTED_BOUNDS,
+            description="test",
+            rule_ids=("A",),
+            ticker=None,
+        )
+
+
+def test_contradiction_finding_inverted_bounds_rejects_a_computed_sum() -> None:
+    with pytest.raises(ValueError, match="must not carry a computed_sum"):
+        ContradictionFinding(
+            contradiction_class=ContradictionClass.INVERTED_BOUNDS,
+            description="test",
+            rule_ids=("A",),
+            ticker="X",
+            computed_sum=1.5,
+        )
+
+
+def test_contradiction_finding_sum_class_rejects_a_ticker() -> None:
+    with pytest.raises(ValueError, match="must not name a single ticker"):
+        ContradictionFinding(
+            contradiction_class=ContradictionClass.SUM_OF_LOWER_BOUNDS_EXCEEDS_ONE,
+            description="test",
+            rule_ids=("A",),
+            ticker="X",
+            computed_sum=1.5,
+        )
+
+
+def test_contradiction_finding_sum_class_requires_a_computed_sum() -> None:
+    with pytest.raises(ValueError, match="must carry a computed_sum"):
+        ContradictionFinding(
+            contradiction_class=ContradictionClass.SUM_OF_UPPER_BOUNDS_BELOW_ONE,
+            description="test",
+            rule_ids=("A",),
+        )
+
+
+# =============================================================================
+# Regression guard: merged_position_bounds and the scan's own internal
+# per-ticker merge must agree -- reviewer finding F1/F2 on this ticket's
+# first round.
+# =============================================================================
+#
+# `merged_position_bounds` (ticket 3.5) and `scan_for_contradictions`'s
+# internal `_scan_inverted_bounds`/`_scan_sum_bounds` (this ticket, 3.7a)
+# now both delegate their per-ticker max/min-with-default merge arithmetic
+# to the single shared `_merge_one_ticker` primitive -- there is exactly
+# one implementation of that arithmetic left in domain/mandate.py. This
+# test is the permanent, concrete proof that the two public-facing
+# call sites genuinely agree for a representative, non-trivial spec (a
+# wildcard rule plus a specific-ticker rule that tightens one ticker
+# further -- mirroring
+# test_merged_bounds_specific_ticker_rule_tightens_one_tickers_upper_bound_further
+# above), not merely an unstated assumption that "it must agree because
+# it's the same code."
+
+
+def test_merged_position_bounds_agrees_with_the_scans_own_internal_merge_per_ticker() -> None:
+    """`merged_position_bounds` and `_merge_one_ticker` compute the identical `(lower, upper)`
+    for every ticker under a wildcard-plus-specific-ticker-tightening MandateSpec.
+
+    Hand check (same scenario as
+    test_merged_bounds_specific_ticker_rule_tightens_one_tickers_upper_bound_further):
+    wildcard MAX_POSITION=0.25 applies to every ticker; MAX_AAPL_TIGHTER=0.10 further
+    tightens AAPL alone. No lower-bound rule exists, so every ticker's lower defaults to
+    0.0. Expected per-ticker merge: AAPL -> (0.0, 0.10), MSFT -> (0.0, 0.25),
+    GOOG -> (0.0, 0.25).
+    """
+    spec = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION", type=RuleType.POSITION_UPPER_BOUND, limit=0.25, applies_to="*"
+            ),
+            MandateRule(
+                id="MAX_AAPL_TIGHTER",
+                type=RuleType.POSITION_UPPER_BOUND,
+                limit=0.10,
+                applies_to="AAPL",
+            ),
+        ),
+    )
+    universe = ("AAPL", "MSFT", "GOOG")
+    expected = {
+        "AAPL": (0.0, 0.10),
+        "MSFT": (0.0, 0.25),
+        "GOOG": (0.0, 0.25),
+    }
+
+    public_bounds = merged_position_bounds(spec, universe)
+
+    for ticker in universe:
+        scan_lower, _lower_winners, scan_upper, _upper_winners = _merge_one_ticker(
+            spec, universe, ticker
+        )
+        scan_bound = (scan_lower, scan_upper)
+
+        assert scan_bound == expected[ticker]
+        assert public_bounds[ticker] == expected[ticker]
+        assert public_bounds[ticker] == scan_bound

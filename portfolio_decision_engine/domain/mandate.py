@@ -842,6 +842,77 @@ class InvertedPositionBoundError(ValueError):
     """
 
 
+# --- Shared per-ticker merge primitive -------------------------------------
+#
+# `_merge_one_ticker` is the SINGLE implementation of the max/min-with-
+# 0.0/1.0-default per-ticker merge arithmetic in this module. It was
+# originally written twice -- once inline in `merged_position_bounds`
+# (this ticket, 3.5) and once, independently, as ticket 3.7a's own
+# `_merge_one_ticker` for its contradiction scan -- until a blind review
+# of 3.7a flagged that duplication as the exact "nothing to keep in sync"
+# failure mode TECH_SPEC.md §3.3 was written to preclude, one layer down
+# from the MandateRule/MandateSpec object model itself. Both
+# `merged_position_bounds` below and 3.7a's `_scan_inverted_bounds`/
+# `_scan_sum_bounds` (further down this module) now call this one
+# function; there is no second copy of the max/min-with-default merge
+# arithmetic anywhere in this module.
+def _merge_one_ticker(
+    spec: MandateSpec, universe: tuple[str, ...], ticker: str
+) -> tuple[float, tuple[str, ...], float, tuple[str, ...]]:
+    """This ticker's own merged `(lower, upper)` bound, plus which rule(s) won each side.
+
+    For this one ticker: merged lower = the MAXIMUM of every rule's
+    non-`None` lower contribution (the tightest/highest floor any rule
+    demands), defaulting to `0.0` (the implicit long-only floor) if no
+    rule constrains the lower side at all; merged upper = the MINIMUM of
+    every rule's non-`None` upper contribution (the tightest/lowest
+    ceiling any rule demands), defaulting to `1.0` (the implicit
+    fully-invested ceiling) if no rule constrains the upper side at all.
+    Also reports which rule id(s) established each winning value
+    (tie-handling: every rule tied for the tightest value on a side is
+    named, never arbitrarily one), defaulting to `()` on a side no rule
+    constrains at all.
+
+    Never raises on an inverted result (`lower > upper`) itself -- callers
+    that need fail-fast behaviour (`merged_position_bounds`) or callers
+    that must keep scanning past an inversion to find every other finding
+    too (3.7a's `_scan_inverted_bounds`/`_scan_sum_bounds`) each decide
+    what to do with the returned values.
+
+    Reads bounds exclusively via `MandateRule.bound_contribution` (ticket
+    3.1, unmodified) -- see this module's "Design: no separate constraint
+    definition" note above.
+    """
+    lower_contributions: list[tuple[float, str]] = []
+    upper_contributions: list[tuple[float, str]] = []
+    for rule in spec.rules:
+        rule_lower, rule_upper = rule.bound_contribution(universe)[ticker]
+        if rule_lower is not None:
+            lower_contributions.append((rule_lower, rule.id))
+        if rule_upper is not None:
+            upper_contributions.append((rule_upper, rule.id))
+
+    if lower_contributions:
+        lower_value = max(value for value, _ in lower_contributions)
+        lower_winners = tuple(
+            sorted({rule_id for value, rule_id in lower_contributions if value == lower_value})
+        )
+    else:
+        lower_value = 0.0
+        lower_winners = ()
+
+    if upper_contributions:
+        upper_value = min(value for value, _ in upper_contributions)
+        upper_winners = tuple(
+            sorted({rule_id for value, rule_id in upper_contributions if value == upper_value})
+        )
+    else:
+        upper_value = 1.0
+        upper_winners = ()
+
+    return lower_value, lower_winners, upper_value, upper_winners
+
+
 def merged_position_bounds(
     spec: MandateSpec, universe: tuple[str, ...]
 ) -> Mapping[str, tuple[float, float]]:
@@ -849,17 +920,12 @@ def merged_position_bounds(
 
     For every ticker in `universe` (every ticker is guaranteed an entry --
     never silently dropped, mirroring this codebase's "never silently drop
-    a ticker" discipline throughout):
-
-      - merged lower = the MAXIMUM of every rule's non-`None` lower
-        contribution for that ticker (the tightest/highest floor any rule
-        demands), defaulting to `0.0` (the implicit long-only floor) if no
-        rule constrains the lower side for that ticker at all.
-      - merged upper = the MINIMUM of every rule's non-`None` upper
-        contribution for that ticker (the tightest/lowest ceiling any rule
-        demands), defaulting to `1.0` (the implicit fully-invested
-        ceiling) if no rule constrains the upper side for that ticker at
-        all.
+    a ticker" discipline throughout), delegates the actual per-ticker
+    max/min-with-default merge arithmetic to `_merge_one_ticker` (the one
+    shared implementation of that arithmetic in this module -- see its own
+    docstring), discarding the winning-rule-id bookkeeping that function
+    also reports, since this function's own public contract only ever
+    returns the numeric `(lower, upper)` pair per ticker.
 
     Raises `InvertedPositionBoundError` immediately if the merged result
     for any ticker has `lower > upper` -- see that exception's own
@@ -868,23 +934,14 @@ def merged_position_bounds(
     ticket 3.7a's later, richer contradiction scan.
 
     Reads bounds exclusively via `MandateRule.bound_contribution` (ticket
-    3.1, unmodified) -- see this module's "Design: no separate constraint
-    definition" note above. `spec.rules == ()` (no rules at all) is a
-    legitimate input: every ticker merges to the implicit `(0.0, 1.0)` box.
+    3.1, unmodified), transitively through `_merge_one_ticker` -- see this
+    module's "Design: no separate constraint definition" note above.
+    `spec.rules == ()` (no rules at all) is a legitimate input: every
+    ticker merges to the implicit `(0.0, 1.0)` box.
     """
     merged: dict[str, tuple[float, float]] = {}
     for ticker in universe:
-        lower_contributions: list[float] = []
-        upper_contributions: list[float] = []
-        for rule in spec.rules:
-            rule_lower, rule_upper = rule.bound_contribution(universe)[ticker]
-            if rule_lower is not None:
-                lower_contributions.append(rule_lower)
-            if rule_upper is not None:
-                upper_contributions.append(rule_upper)
-
-        lower = max(lower_contributions) if lower_contributions else 0.0
-        upper = min(upper_contributions) if upper_contributions else 1.0
+        lower, _lower_winners, upper, _upper_winners = _merge_one_ticker(spec, universe, ticker)
 
         if lower > upper:
             raise InvertedPositionBoundError(
@@ -924,3 +981,302 @@ def mandate_rule_digest(spec: MandateSpec) -> str:
     )
     raw = "\n".join(rule_reprs)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.7a -- deterministic contradiction scan
+# =============================================================================
+#
+# TECH_SPEC.md §4 STAGE 5 CHECK MANDATE PROCESS: "... run the deterministic
+# contradiction scan defined in STAGE 6." STAGE 6 §6.1(a): "The MVP A grammar
+# (§3.3) is bounded enough that certain contradictions are decidable without
+# solving. These are detected and the specific contradicting rules are
+# named" -- three classes: inverted bounds, Sigma(lower bounds) > 1,
+# Sigma(upper bounds) < 1. This ticket's own acceptance criterion (AC-8,
+# first sentence only -- see BUILD_BACKLOG.md ticket 3.7a's own scope note)
+# is "each of the three classes is detected and the specific rule ids are
+# named."
+#
+# Everything above this point (RuleType, RuleStatus, RuleTickerNotFound,
+# RuleEvaluation, MandateRule, MandateSpec, MalformedMandateConfigError,
+# mandate_spec_from_mapping, ComplianceReport, evaluate_mandate,
+# InvertedPositionBoundError, merged_position_bounds, mandate_rule_digest)
+# is unmodified by this section.
+#
+# --- Scope: what this ticket is, and is not -------------------------------
+#
+# This ticket builds only the standalone, independently-callable scan
+# function itself (`scan_for_contradictions`) and its result type
+# (`ContradictionFinding`/`ContradictionClass`). It deliberately does NOT:
+#
+#   - Wire the scan into any pipeline stage. `pipeline/` remains untouched;
+#     no `StageResult` exists yet. A future STAGE 5 pipeline-wiring ticket
+#     is responsible for actually invoking this scan "before any solve" as
+#     part of assembling `CHECK_MANDATE`.
+#   - Call this scan from `optimize_portfolio` or `evaluate_mandate`
+#     automatically.
+#   - Report general solver infeasibility (ticket 3.7b) or enforce
+#     no-silent-relaxation as its own dedicated concern (ticket 3.7c) --
+#     though this scan itself never relaxes/discards/reinterprets a rule;
+#     it only reports what it finds.
+#
+# --- Design: placement in domain/mandate.py, not domain/optimizer.py ------
+#
+# TECH_SPEC.md places this scan conceptually inside STAGE 6's own
+# infeasibility discussion (§6.1), the same territory
+# `domain/optimizer.py`'s `merged_position_bounds`/`InvertedPositionBoundError`
+# (ticket 3.5) already occupies -- but STAGE 5's own PROCESS row is explicit
+# that the scan itself "runs in CHECK_MANDATE, before any solve", i.e. it is
+# entirely independent of whether STAGE 6 (a real SLSQP solve) ever actually
+# runs. It logically belongs to mandate *validation*, not optimizer
+# mechanics, and evaluating it requires nothing beyond `MandateRule`/
+# `MandateSpec`/`MandateRule.bound_contribution` -- all already present in
+# this module (ticket 3.1), unmodified. Placing it here also avoids a
+# dependency cycle: `domain/optimizer.py` already imports from
+# `domain/mandate.py`, so a scan placed in `domain/optimizer.py` that
+# `domain/mandate.py` needed (e.g. for a future CHECK_MANDATE pipeline
+# ticket importing this same scan from `domain/mandate.py`, not
+# `domain/optimizer.py`) would risk a cycle; this scan needs nothing from
+# `domain/optimizer.py`, so it stays here.
+#
+# --- Design: a new, separate, richer scan -- NOT a retrofit of ticket 3.5 -
+#
+# `merged_position_bounds`/`InvertedPositionBoundError` (ticket 3.5, above)
+# is a narrow, mechanical, per-ticker merge whose own
+# `InvertedPositionBoundError` deliberately names only the offending
+# *ticker*, not the specific rules -- its own docstring explicitly defers
+# "naming the specific contradicting rules" to this ticket. This section
+# does not change `merged_position_bounds`'s own public signature, return
+# type, or externally-observable behaviour (including when it raises
+# `InvertedPositionBoundError` and that exception's message format); it
+# builds a new, separate, richer scan that (a) names the specific rule
+# id(s) implicated in an inversion, and (b) additionally covers the two
+# portfolio-wide, summed-across-tickers classes that a per-ticker merge
+# cannot even express. Both `merged_position_bounds` and this scan do,
+# however, now share one underlying per-ticker merge primitive,
+# `_merge_one_ticker` (defined in the ticket 3.5 section above) -- a
+# subsequent same-scope refactor that consolidated what were originally
+# two independent copies of the same max/min-with-default merge
+# arithmetic into the single implementation TECH_SPEC.md §3.3's "nothing
+# to keep in sync" principle calls for, without altering either
+# function's own observable contract.
+#
+# --- Design: tie-handling -- never arbitrarily pick one winner ------------
+#
+# For inverted bounds (class 1), if multiple rules tie for the tightest
+# value on one side (e.g. two independent MAX_X rules both at limit=0.10),
+# ALL tied rules are named on that side -- never arbitrarily one, mirroring
+# this codebase's "never silently drop" discipline (`CheckResult
+# .affected_tickers`, `RuleEvaluation.affected_tickers`).
+#
+# --- Design: reporting granularity for the two sum-based classes ----------
+#
+# For classes 2/3, "the contributing rules" means: for each ticker in
+# `universe`, whichever rule(s) established that ticker's own merged
+# (tightest) lower/upper bound -- i.e. the rule(s) that actually determine
+# the number being summed for that ticker, exactly mirroring class 1's own
+# tie-handling. A rule is named ONCE in the finding even if it is the
+# winning contributor for many tickers (e.g. a single wildcard rule
+# constraining an entire universe is named once, not once per ticker) --
+# `rule_ids` is a set of rule ids, not a per-ticker list. A ticker whose
+# merged bound on that side is the implicit default (no rule constrains it
+# at all: `0.0` for lower, `1.0` for upper) contributes no rule id for that
+# ticker's own share of the sum -- only genuinely rule-constrained
+# contributions are named, per AC-8's "naming the contradicting rules."
+#
+# --- Design: never silently stop at the first finding ----------------------
+#
+# `scan_for_contradictions` reports EVERY finding across all three classes
+# in one call -- every inverted-bounds ticker (class 1 can fire more than
+# once, once per distinct ticker), plus class 2 (at most once: the universe
+# either over-commits its lower bounds in total or it does not), plus
+# class 3 (at most once, symmetrically). An empty result tuple means no
+# contradiction was found; findings are never suppressed after the first.
+
+
+class ContradictionClass(Enum):
+    """Which of TECH_SPEC.md §6.1(a)'s three deterministic contradiction classes fired.
+
+    A closed, finite grammar (an `enum.Enum`, not a validated string),
+    mirroring this module's own `RuleType`/`RuleStatus` precedent.
+    """
+
+    INVERTED_BOUNDS = "inverted_bounds"
+    SUM_OF_LOWER_BOUNDS_EXCEEDS_ONE = "sum_of_lower_bounds_exceeds_one"
+    SUM_OF_UPPER_BOUNDS_BELOW_ONE = "sum_of_upper_bounds_below_one"
+
+
+@dataclass(frozen=True)
+class ContradictionFinding:
+    """One deterministic contradiction `scan_for_contradictions` found -- AC-8's own output shape.
+
+    - `contradiction_class`: which of the three classes this finding is.
+    - `description`: a human-readable explanation, naming the class and the
+      specific numbers involved -- never merely "something's wrong".
+    - `rule_ids`: the sorted, deduplicated tuple of every `MandateRule.id`
+      implicated in this finding. Never empty (a finding with no named
+      rule would contradict AC-8's own "naming the contradicting rules").
+      For class 1 (`INVERTED_BOUNDS`): the union of every rule that
+      contributed the winning (tightest) lower value for `ticker`, and
+      every rule that contributed the winning (tightest) upper value for
+      `ticker` -- see this module's "Design: tie-handling" note above.
+      For classes 2/3: every rule that is the winning contributor to any
+      ticker's own merged bound on the over/under-committed side -- see
+      this module's "Design: reporting granularity" note above.
+    - `ticker`: the single ticker this finding concerns. Set only for
+      `INVERTED_BOUNDS` (a per-ticker finding); `None` for the two
+      portfolio-wide sum classes.
+    - `computed_sum`: the actual Sigma(lower bounds)/Sigma(upper bounds)
+      this finding reports. Set only for the two sum classes; `None` for
+      `INVERTED_BOUNDS` (which has no portfolio-wide sum of its own).
+    """
+
+    contradiction_class: ContradictionClass
+    description: str
+    rule_ids: tuple[str, ...]
+    ticker: str | None = None
+    computed_sum: float | None = None
+
+    def __post_init__(self) -> None:
+        if not self.description.strip():
+            raise ValueError("ContradictionFinding.description must be non-empty")
+        if not self.rule_ids:
+            raise ValueError(
+                f"ContradictionFinding({self.contradiction_class!r}).rule_ids must not be "
+                "empty -- AC-8 requires every finding to name the contradicting rule(s)"
+            )
+        if len(set(self.rule_ids)) != len(self.rule_ids):
+            raise ValueError(
+                f"ContradictionFinding({self.contradiction_class!r}).rule_ids contains a "
+                f"duplicate: {self.rule_ids!r}"
+            )
+        if tuple(sorted(self.rule_ids)) != tuple(self.rule_ids):
+            raise ValueError(
+                f"ContradictionFinding({self.contradiction_class!r}).rule_ids must be sorted "
+                f"(TECH_SPEC.md §7 determinism convention), got {self.rule_ids!r}"
+            )
+        if self.contradiction_class is ContradictionClass.INVERTED_BOUNDS:
+            if self.ticker is None:
+                raise ValueError("INVERTED_BOUNDS finding must name a ticker")
+            if self.computed_sum is not None:
+                raise ValueError("INVERTED_BOUNDS finding must not carry a computed_sum")
+        else:
+            if self.ticker is not None:
+                raise ValueError(
+                    f"{self.contradiction_class!r} finding is portfolio-wide and must not "
+                    "name a single ticker"
+                )
+            if self.computed_sum is None:
+                raise ValueError(f"{self.contradiction_class!r} finding must carry a computed_sum")
+
+
+def _scan_inverted_bounds(
+    spec: MandateSpec, universe: tuple[str, ...]
+) -> tuple[ContradictionFinding, ...]:
+    """Class 1: `merged lower > merged upper` for any ticker, naming the winning rule(s) per side.
+    """
+    findings: list[ContradictionFinding] = []
+    for ticker in universe:
+        lower_value, lower_winners, upper_value, upper_winners = _merge_one_ticker(
+            spec, universe, ticker
+        )
+        if lower_value <= upper_value:
+            continue
+        rule_ids = tuple(sorted(set(lower_winners) | set(upper_winners)))
+        findings.append(
+            ContradictionFinding(
+                contradiction_class=ContradictionClass.INVERTED_BOUNDS,
+                description=(
+                    f"ticker {ticker!r}: merged lower bound {lower_value!r} (from rule(s) "
+                    f"{lower_winners!r}) exceeds merged upper bound {upper_value!r} (from "
+                    f"rule(s) {upper_winners!r})"
+                ),
+                rule_ids=rule_ids,
+                ticker=ticker,
+            )
+        )
+    return tuple(findings)
+
+
+def _scan_sum_bounds(
+    spec: MandateSpec, universe: tuple[str, ...]
+) -> tuple[ContradictionFinding, ...]:
+    """Classes 2/3: Sigma(effective lower bounds) > 1, or Sigma(effective upper bounds) < 1."""
+    if not universe:
+        return ()
+
+    lower_sum = 0.0
+    lower_rule_ids: set[str] = set()
+    upper_sum = 0.0
+    upper_rule_ids: set[str] = set()
+    for ticker in universe:
+        lower_value, lower_winners, upper_value, upper_winners = _merge_one_ticker(
+            spec, universe, ticker
+        )
+        lower_sum += lower_value
+        lower_rule_ids.update(lower_winners)
+        upper_sum += upper_value
+        upper_rule_ids.update(upper_winners)
+
+    findings: list[ContradictionFinding] = []
+    if lower_sum > 1.0:
+        findings.append(
+            ContradictionFinding(
+                contradiction_class=ContradictionClass.SUM_OF_LOWER_BOUNDS_EXCEEDS_ONE,
+                description=(
+                    f"Sigma(effective lower bounds) over universe={universe!r} is "
+                    f"{lower_sum!r}, exceeding 1.0 -- even holding every ticker at its "
+                    "minimum floor already over-allocates the portfolio"
+                ),
+                rule_ids=tuple(sorted(lower_rule_ids)),
+                computed_sum=lower_sum,
+            )
+        )
+    if upper_sum < 1.0:
+        findings.append(
+            ContradictionFinding(
+                contradiction_class=ContradictionClass.SUM_OF_UPPER_BOUNDS_BELOW_ONE,
+                description=(
+                    f"Sigma(effective upper bounds) over universe={universe!r} is "
+                    f"{upper_sum!r}, below 1.0 -- even holding every ticker at its maximum "
+                    "ceiling still cannot reach full investment"
+                ),
+                rule_ids=tuple(sorted(upper_rule_ids)),
+                computed_sum=upper_sum,
+            )
+        )
+    return tuple(findings)
+
+
+def scan_for_contradictions(
+    spec: MandateSpec, universe: tuple[str, ...]
+) -> tuple[ContradictionFinding, ...]:
+    """The deterministic contradiction scan -- TECH_SPEC.md §6.1(a), this ticket's own AC-8.
+
+    Runs all three decidable-without-solving contradiction classes over
+    `spec`'s rules, merged per `universe`, and returns every finding across
+    all three -- never stopping at the first (see this module's "Design:
+    never silently stop at the first finding" note above):
+
+      1. `ContradictionClass.INVERTED_BOUNDS` -- once per ticker whose
+         merged lower bound exceeds its merged upper bound.
+      2. `ContradictionClass.SUM_OF_LOWER_BOUNDS_EXCEEDS_ONE` -- at most
+         once, if Sigma(every ticker's own merged lower bound) > 1.0.
+      3. `ContradictionClass.SUM_OF_UPPER_BOUNDS_BELOW_ONE` -- at most
+         once, if Sigma(every ticker's own merged upper bound) < 1.0.
+
+    Returns `()` (empty tuple) if none of the three classes fire for any
+    ticker -- a well-formed mandate produces no findings. Never raises for
+    a contradictory `MandateSpec`; reports every finding as data instead
+    (this is a pure, read-only diagnostic scan, not a fail-fast guard like
+    `merged_position_bounds`'s own `InvertedPositionBoundError`).
+
+    Reads bounds exclusively via `MandateRule.bound_contribution` (ticket
+    3.1, unmodified) -- no second, parallel bounds representation, mirroring
+    `merged_position_bounds`'s own "Design: no separate constraint
+    definition" precedent.
+    """
+    findings: list[ContradictionFinding] = []
+    findings.extend(_scan_inverted_bounds(spec, universe))
+    findings.extend(_scan_sum_bounds(spec, universe))
+    return tuple(findings)
