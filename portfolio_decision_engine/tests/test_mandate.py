@@ -16,16 +16,21 @@ work. See "THE INVARIANT" comment ahead of them.
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from portfolio_decision_engine.domain.mandate import (
     WILDCARD_SCOPE,
+    MalformedMandateConfigError,
     MandateRule,
     MandateSpec,
     RuleEvaluation,
     RuleStatus,
     RuleTickerNotFound,
     RuleType,
+    mandate_rule_digest,
+    mandate_spec_from_mapping,
 )
 from portfolio_decision_engine.domain.portfolio import Weights
 
@@ -464,3 +469,362 @@ def test_rule_evaluation_rejects_unsorted_affected_tickers() -> None:
             limit=0.25,
             affected_tickers=("MSFT", "AAPL"),
         )
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.2 -- mandate_spec_from_mapping (pure parser)
+#
+# All tests in this section pass an already-parsed in-memory dict directly
+# to mandate_spec_from_mapping -- no file I/O anywhere here. See
+# test_mandates_adapter.py for the file-reading half.
+# =============================================================================
+
+# TECH_SPEC.md §3.3's own worked example, as an already-loaded mapping
+# (exactly what yaml.safe_load(...)["mandates"]["balanced-mandate-v1"]
+# would produce from the real config/mandates.yaml).
+_BALANCED_MANDATE_V1_MAPPING = {
+    "rules": [
+        {"id": "MAX_POSITION", "type": "position_upper_bound", "limit": 0.25, "applies_to": "*"},
+        {"id": "MIN_POSITION", "type": "position_lower_bound", "limit": 0.00, "applies_to": "*"},
+    ]
+}
+
+
+def test_mandate_spec_from_mapping_parses_the_tech_spec_worked_example() -> None:
+    spec = mandate_spec_from_mapping("balanced-mandate-v1", _BALANCED_MANDATE_V1_MAPPING)
+
+    assert spec.mandate_id == "balanced-mandate-v1"
+    assert spec.rules == (
+        MandateRule(
+            id="MAX_POSITION",
+            type=RuleType.POSITION_UPPER_BOUND,
+            limit=0.25,
+            applies_to=WILDCARD_SCOPE,
+        ),
+        MandateRule(
+            id="MIN_POSITION",
+            type=RuleType.POSITION_LOWER_BOUND,
+            limit=0.00,
+            applies_to=WILDCARD_SCOPE,
+        ),
+    )
+
+
+def test_mandate_spec_from_mapping_rejects_non_mapping_top_level_value() -> None:
+    with pytest.raises(MalformedMandateConfigError, match="mapping"):
+        mandate_spec_from_mapping("balanced-mandate-v1", ["not", "a", "mapping"])
+
+
+def test_mandate_spec_from_mapping_rejects_missing_rules_key() -> None:
+    with pytest.raises(MalformedMandateConfigError, match="rules"):
+        mandate_spec_from_mapping("balanced-mandate-v1", {})
+
+
+def test_mandate_spec_from_mapping_rejects_rules_that_is_not_a_sequence() -> None:
+    with pytest.raises(MalformedMandateConfigError, match="sequence"):
+        mandate_spec_from_mapping("balanced-mandate-v1", {"rules": {"id": "MAX_POSITION"}})
+
+
+def test_mandate_spec_from_mapping_rejects_a_rule_missing_a_required_key() -> None:
+    mapping = {
+        "rules": [
+            {"id": "MAX_POSITION", "type": "position_upper_bound", "limit": 0.25}
+            # missing "applies_to"
+        ]
+    }
+    with pytest.raises(MalformedMandateConfigError, match="applies_to"):
+        mandate_spec_from_mapping("balanced-mandate-v1", mapping)
+
+
+def test_mandate_spec_from_mapping_rejects_an_unrecognised_rule_type_string() -> None:
+    mapping = {
+        "rules": [
+            {
+                "id": "WEIRD_RULE",
+                "type": "not_a_real_rule_type",
+                "limit": 0.25,
+                "applies_to": "*",
+            }
+        ]
+    }
+    with pytest.raises(MalformedMandateConfigError, match="not_a_real_rule_type"):
+        mandate_spec_from_mapping("balanced-mandate-v1", mapping)
+
+
+def test_mandate_spec_from_mapping_rejects_a_non_string_rule_id() -> None:
+    mapping = {
+        "rules": [
+            {"id": 123, "type": "position_upper_bound", "limit": 0.25, "applies_to": "*"}
+        ]
+    }
+    with pytest.raises(MalformedMandateConfigError, match="id must be a string"):
+        mandate_spec_from_mapping("balanced-mandate-v1", mapping)
+
+
+def test_mandate_spec_from_mapping_rejects_a_non_string_applies_to() -> None:
+    mapping = {
+        "rules": [
+            {"id": "MAX_POSITION", "type": "position_upper_bound", "limit": 0.25, "applies_to": 1}
+        ]
+    }
+    with pytest.raises(MalformedMandateConfigError, match="applies_to must be a string"):
+        mandate_spec_from_mapping("balanced-mandate-v1", mapping)
+
+
+def test_mandate_spec_from_mapping_rejects_a_non_numeric_limit() -> None:
+    mapping = {
+        "rules": [
+            {
+                "id": "MAX_POSITION",
+                "type": "position_upper_bound",
+                "limit": "a quarter",
+                "applies_to": "*",
+            }
+        ]
+    }
+    with pytest.raises(MalformedMandateConfigError, match="numeric"):
+        mandate_spec_from_mapping("balanced-mandate-v1", mapping)
+
+
+def test_mandate_spec_from_mapping_rejects_a_boolean_limit() -> None:
+    """`isinstance(True, int)` is True in Python -- explicitly excluded, a bool is never a limit."""
+    mapping = {
+        "rules": [
+            {"id": "MAX_POSITION", "type": "position_upper_bound", "limit": True, "applies_to": "*"}
+        ]
+    }
+    with pytest.raises(MalformedMandateConfigError, match="numeric"):
+        mandate_spec_from_mapping("balanced-mandate-v1", mapping)
+
+
+def test_mandate_spec_from_mapping_lets_a_single_rules_own_malformed_field_propagate() -> None:
+    """A single rule's own internally-contradictory field (ticket 3.1's own
+    MandateRule.__post_init__ validation, e.g. a negative position_upper_bound
+    limit) is not this ticket's own cross-rule-contradiction job (see this
+    module's own scope note) -- it still raises, via MandateRule construction.
+    """
+    mapping = {
+        "rules": [
+            {
+                "id": "MAX_POSITION",
+                "type": "position_upper_bound",
+                "limit": -0.01,
+                "applies_to": "*",
+            }
+        ]
+    }
+    with pytest.raises(ValueError, match="position_upper_bound"):
+        mandate_spec_from_mapping("balanced-mandate-v1", mapping)
+
+
+def test_mandate_spec_from_mapping_rejects_duplicate_rule_ids_via_mandate_spec() -> None:
+    """Rule-id uniqueness is delegated to MandateSpec.__post_init__ (ticket 3.1), not
+    re-validated by the parser itself.
+    """
+    mapping = {
+        "rules": [
+            {
+                "id": "MAX_POSITION",
+                "type": "position_upper_bound",
+                "limit": 0.25,
+                "applies_to": "*",
+            },
+            {
+                "id": "MAX_POSITION",
+                "type": "position_lower_bound",
+                "limit": 0.00,
+                "applies_to": "*",
+            },
+        ]
+    }
+    with pytest.raises(ValueError, match="unique"):
+        mandate_spec_from_mapping("balanced-mandate-v1", mapping)
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.2 -- mandate_rule_digest
+# =============================================================================
+
+
+def _balanced_spec() -> MandateSpec:
+    return MandateSpec(
+        mandate_id="balanced-mandate-v1",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION",
+                type=RuleType.POSITION_UPPER_BOUND,
+                limit=0.25,
+                applies_to=WILDCARD_SCOPE,
+            ),
+            MandateRule(
+                id="MIN_POSITION",
+                type=RuleType.POSITION_LOWER_BOUND,
+                limit=0.00,
+                applies_to=WILDCARD_SCOPE,
+            ),
+        ),
+    )
+
+
+def test_mandate_rule_digest_is_a_deterministic_sha256_hex_string() -> None:
+    digest = mandate_rule_digest(_balanced_spec())
+
+    assert isinstance(digest, str)
+    assert len(digest) == 64  # sha256 hexdigest length
+    assert all(c in "0123456789abcdef" for c in digest)
+
+
+def test_mandate_rule_digest_is_identical_for_two_independently_constructed_specs() -> None:
+    """Two independently-constructed MandateSpecs with identical rule content produce
+    the exact same digest string -- 'stable' per this ticket's own acceptance criterion.
+    """
+    spec_a = _balanced_spec()
+    spec_b = mandate_spec_from_mapping("balanced-mandate-v1", _BALANCED_MANDATE_V1_MAPPING)
+
+    assert spec_a is not spec_b
+    assert mandate_rule_digest(spec_a) == mandate_rule_digest(spec_b)
+
+
+def test_mandate_rule_digest_is_stable_across_repeated_calls() -> None:
+    spec = _balanced_spec()
+
+    assert mandate_rule_digest(spec) == mandate_rule_digest(spec)
+    assert mandate_rule_digest(spec) == mandate_rule_digest(_balanced_spec())
+
+
+def test_mandate_rule_digest_is_insensitive_to_rule_order() -> None:
+    """Design decision (documented in domain/mandate.py): the digest sorts each rule's
+    own representation before hashing, so reordering the same rules never changes it --
+    two rules evaluate independently of each other, so order carries no policy meaning.
+    """
+    forward_order = MandateSpec(
+        mandate_id="balanced-mandate-v1",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION",
+                type=RuleType.POSITION_UPPER_BOUND,
+                limit=0.25,
+                applies_to=WILDCARD_SCOPE,
+            ),
+            MandateRule(
+                id="MIN_POSITION",
+                type=RuleType.POSITION_LOWER_BOUND,
+                limit=0.00,
+                applies_to=WILDCARD_SCOPE,
+            ),
+        ),
+    )
+    reversed_order = MandateSpec(
+        mandate_id="balanced-mandate-v1",
+        rules=(
+            MandateRule(
+                id="MIN_POSITION",
+                type=RuleType.POSITION_LOWER_BOUND,
+                limit=0.00,
+                applies_to=WILDCARD_SCOPE,
+            ),
+            MandateRule(
+                id="MAX_POSITION",
+                type=RuleType.POSITION_UPPER_BOUND,
+                limit=0.25,
+                applies_to=WILDCARD_SCOPE,
+            ),
+        ),
+    )
+
+    assert forward_order.rules != reversed_order.rules  # genuinely different tuple order
+    assert mandate_rule_digest(forward_order) == mandate_rule_digest(reversed_order)
+
+
+def test_mandate_rule_digest_changes_when_rule_id_changes() -> None:
+    base = _balanced_spec()
+    changed = MandateSpec(
+        mandate_id=base.mandate_id,
+        rules=(
+            dataclasses.replace(base.rules[0], id="DIFFERENT_ID"),
+            base.rules[1],
+        ),
+    )
+
+    assert mandate_rule_digest(base) != mandate_rule_digest(changed)
+
+
+def test_mandate_rule_digest_changes_when_rule_type_changes() -> None:
+    base = _balanced_spec()
+    changed = MandateSpec(
+        mandate_id=base.mandate_id,
+        rules=(
+            MandateRule(
+                id=base.rules[0].id,
+                type=RuleType.POSITION_LOWER_BOUND,
+                limit=base.rules[0].limit,
+                applies_to=base.rules[0].applies_to,
+            ),
+            base.rules[1],
+        ),
+    )
+
+    assert mandate_rule_digest(base) != mandate_rule_digest(changed)
+
+
+def test_mandate_rule_digest_changes_when_rule_limit_changes() -> None:
+    base = _balanced_spec()
+    changed = MandateSpec(
+        mandate_id=base.mandate_id,
+        rules=(
+            dataclasses.replace(base.rules[0], limit=0.30),
+            base.rules[1],
+        ),
+    )
+
+    assert mandate_rule_digest(base) != mandate_rule_digest(changed)
+
+
+def test_mandate_rule_digest_changes_when_rule_applies_to_changes() -> None:
+    base = _balanced_spec()
+    changed = MandateSpec(
+        mandate_id=base.mandate_id,
+        rules=(
+            dataclasses.replace(base.rules[0], applies_to="AAPL"),
+            base.rules[1],
+        ),
+    )
+
+    assert mandate_rule_digest(base) != mandate_rule_digest(changed)
+
+
+def test_mandate_rule_digest_changes_when_a_rule_is_added() -> None:
+    base = _balanced_spec()
+    extra_rule = MandateRule(
+        id="MAX_AAPL", type=RuleType.POSITION_UPPER_BOUND, limit=0.40, applies_to="AAPL"
+    )
+    changed = MandateSpec(mandate_id=base.mandate_id, rules=(*base.rules, extra_rule))
+
+    assert mandate_rule_digest(base) != mandate_rule_digest(changed)
+
+
+def test_mandate_rule_digest_differs_between_mandates_with_disjoint_rule_content() -> None:
+    spec_a = MandateSpec(
+        mandate_id="a",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION",
+                type=RuleType.POSITION_UPPER_BOUND,
+                limit=0.25,
+                applies_to=WILDCARD_SCOPE,
+            ),
+        ),
+    )
+    spec_b = MandateSpec(
+        mandate_id="b",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION",
+                type=RuleType.POSITION_UPPER_BOUND,
+                limit=0.50,
+                applies_to=WILDCARD_SCOPE,
+            ),
+        ),
+    )
+
+    assert mandate_rule_digest(spec_a) != mandate_rule_digest(spec_b)

@@ -1,0 +1,26 @@
+# Mandate definitions — TECH_SPEC.md §3.3, §8.
+#
+# TECH_SPEC.md §8: "config/mandates.yaml" is the committed, versioned home
+# for mandate definitions, "doubling as the assumptions register" — the
+# same file the code loads is the file a reviewer reads to see exactly
+# what a mandate id means.
+#
+# `balanced-mandate-v1` below is TECH_SPEC.md §3.3's own worked example,
+# reproduced verbatim (not fabricated data): a per-position ceiling of 25%
+# and a long-only floor of 0% applied uniformly to every ticker.
+#
+# BUILD_BACKLOG.md ticket 3.2: `adapters/mandates.py` reads this file;
+# `domain/mandate.py`'s `mandate_spec_from_mapping` parses one mandate's
+# already-loaded mapping into a `MandateSpec`.
+
+mandates:
+  balanced-mandate-v1:
+    rules:
+      - id: MAX_POSITION
+        type: position_upper_bound
+        limit: 0.25
+        applies_to: "*"
+      - id: MIN_POSITION
+        type: position_lower_bound
+        limit: 0.00
+        applies_to: "*"

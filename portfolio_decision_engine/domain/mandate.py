@@ -131,9 +131,11 @@ of overloading `UniverseMismatch`'s existing, narrower meaning.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import hashlib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 from portfolio_decision_engine.domain.portfolio import Weights
 
@@ -406,3 +408,207 @@ class MandateSpec:
                 f"MandateSpec({self.mandate_id!r}): rule ids must be unique, "
                 f"found duplicate(s) {duplicates!r} in {ids!r}"
             )
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.2 — pure parsing + rule-digest derivation
+# =============================================================================
+#
+# Everything below this line is ticket 3.2's addition. Nothing above this
+# point (RuleType, RuleStatus, RuleTickerNotFound, RuleEvaluation,
+# MandateRule, MandateSpec) is modified by it.
+#
+# --- Scope: what "malformed rule parameters" means in *this* ticket ------
+#
+# TECH_SPEC.md §4 STAGE 1 INGEST's own FAILURE CONDITION names two things
+# together: "unknown mandate id * malformed rule parameters (e.g. a lower
+# bound above an upper bound for the same scope)". The *loader's* half —
+# an unknown mandate id — is `adapters/mandates.py`'s `UnknownMandateError`
+# (this ticket). The *parenthetical example* the FAILURE CONDITION gives —
+# "a lower bound above an upper bound for the same scope" — is a CROSS-RULE
+# contradiction between two individually well-formed rules (e.g. MAX with
+# limit=0.10 and MIN with limit=0.20 for the same applies_to), which
+# `MandateRule.__post_init__` cannot detect by construction (it only
+# validates one rule in isolation). BUILD_BACKLOG.md ticket 3.7a is
+# explicitly and separately scoped to exactly this: "Deterministic
+# contradiction detection over the supported grammar: inverted bounds *
+# Sigma(lower bounds) > 1 * Sigma(upper bounds) < 1 ... Runs in
+# CHECK_MANDATE, before any solve" (its own acceptance criterion, AC-8,
+# names the same "inverted bounds" case verbatim). Detecting it here too
+# would duplicate 3.7a's own explicitly-scoped deliverable and pre-empt
+# its "runs in CHECK_MANDATE" placement. This ticket's own "malformed rule
+# parameters" therefore means the narrower, genuinely-this-ticket's-job
+# case: a mapping whose *shape* does not describe a valid rule at all --
+# a missing key, an unrecognised `type` string outside the closed
+# `RuleType` grammar, a non-numeric `limit`, `rules` not being a sequence,
+# etc. Each such structural defect raises `MalformedMandateConfigError`
+# below. A single rule's own internally-contradictory field (e.g. a
+# negative position_upper_bound limit) is still caught by
+# `MandateRule.__post_init__` exactly as ticket 3.1 already built it --
+# this parser lets that `ValueError` surface, wrapped with the mandate id
+# and offending rule id for context.
+#
+# --- Design: digest is order-INSENSITIVE ----------------------------------
+#
+# `mandate_rule_digest` sorts each rule's canonical string representation
+# before hashing. Two rules evaluate independently of each other (see this
+# module's own "wildcard rules are per-position, not aggregate" design
+# note above) -- nothing about this grammar's *effective meaning* depends
+# on the order rules happen to be listed in the YAML file. Reordering the
+# same rules in `config/mandates.yaml` is therefore treated as the *same*
+# mandate policy and produces the *same* digest -- proven directly by
+# `test_mandate.py`'s dedicated order-insensitivity test. The digest still
+# changes if any rule's own `id`/`type`/`limit`/`applies_to` changes, or if
+# a rule is added/removed, since those change the sorted string set itself.
+
+
+class MalformedMandateConfigError(ValueError):
+    """A mandate mapping's shape does not describe a valid `MandateRule`/`MandateSpec`.
+
+    Raised by `mandate_spec_from_mapping` for a structural defect in an
+    already-parsed mandate mapping -- a missing required key, a `rules`
+    value that is not a sequence, a `type` string outside the closed
+    `RuleType` grammar, or a non-numeric `limit`. See this module's own
+    "Scope: what 'malformed rule parameters' means in *this* ticket" note
+    above for why cross-rule contradictions (e.g. an inverted bound
+    between two individually well-formed rules) are deliberately NOT
+    raised here -- that is BUILD_BACKLOG.md ticket 3.7a's own,
+    separately-scoped deliverable.
+
+    A single rule's own internally-contradictory field (e.g. a negative
+    `position_upper_bound` limit) is raised as a plain `ValueError` by
+    `MandateRule.__post_init__` itself (ticket 3.1, unmodified) -- this
+    parser does not re-wrap that specific case, so callers catching
+    `MalformedMandateConfigError` alone will not catch it; TECH_SPEC.md §9
+    already treats `ValueError` broadly as this codebase's general
+    malformed-configuration signal, and both are subclasses of it.
+    """
+
+
+_RULE_TYPE_BY_VALUE: Mapping[str, RuleType] = {member.value: member for member in RuleType}
+
+
+def _require_mapping(value: Any, *, what: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise MalformedMandateConfigError(f"{what} must be a mapping, got {type(value).__name__}")
+    return value
+
+
+def _parse_rule(raw_rule: Any, *, mandate_id: str, index: int) -> MandateRule:
+    """Parse one already-loaded rule mapping into a `MandateRule`.
+
+    Raises `MalformedMandateConfigError` for a structural defect (missing
+    key, wrong shape, unrecognised `type` string, non-numeric `limit`).
+    Lets `MandateRule.__post_init__`'s own `ValueError` (a single rule's
+    internally-contradictory field, e.g. a negative upper-bound limit)
+    propagate as-is -- see this module's docstring section above.
+    """
+    context = f"MandateSpec({mandate_id!r}) rules[{index}]"
+    rule_mapping = _require_mapping(raw_rule, what=context)
+
+    missing = [key for key in ("id", "type", "limit", "applies_to") if key not in rule_mapping]
+    if missing:
+        raise MalformedMandateConfigError(
+            f"{context} is missing required key(s) {sorted(missing)!r}: {rule_mapping!r}"
+        )
+
+    raw_id = rule_mapping["id"]
+    if not isinstance(raw_id, str):
+        raise MalformedMandateConfigError(f"{context}.id must be a string, got {raw_id!r}")
+
+    raw_type = rule_mapping["type"]
+    if not isinstance(raw_type, str) or raw_type not in _RULE_TYPE_BY_VALUE:
+        raise MalformedMandateConfigError(
+            f"{context}.type must be one of {sorted(_RULE_TYPE_BY_VALUE)!r}, got {raw_type!r}"
+        )
+    rule_type = _RULE_TYPE_BY_VALUE[raw_type]
+
+    raw_limit = rule_mapping["limit"]
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, (int, float)):
+        raise MalformedMandateConfigError(
+            f"{context}.limit must be numeric, got {raw_limit!r} ({type(raw_limit).__name__})"
+        )
+
+    raw_applies_to = rule_mapping["applies_to"]
+    if not isinstance(raw_applies_to, str):
+        raise MalformedMandateConfigError(
+            f"{context}.applies_to must be a string, got {raw_applies_to!r}"
+        )
+
+    try:
+        return MandateRule(
+            id=raw_id, type=rule_type, limit=float(raw_limit), applies_to=raw_applies_to
+        )
+    except ValueError as exc:
+        # A single rule's own internally-contradictory field
+        # (MandateRule.__post_init__, ticket 3.1) -- re-raised with the
+        # mandate/rule context prepended, not swallowed or reclassified.
+        raise ValueError(f"{context}: {exc}") from exc
+
+
+def mandate_spec_from_mapping(mandate_id: str, mapping: Any) -> MandateSpec:
+    """Parse one already-loaded mandate mapping (e.g. `{"rules": [...]}`) into a `MandateSpec`.
+
+    Pure parsing -- no file I/O, no `yaml` import, consistent with
+    `domain/`'s layering (TECH_SPEC.md §3.1, enforced by
+    `test_import_boundary.py`). `mapping` is exactly the value found
+    under `mandates: <mandate_id>:` in the already-`yaml.safe_load`ed
+    config structure that `adapters/mandates.py` reads from disk; this
+    function never touches a real file and is fully testable against a
+    plain in-memory `dict`.
+
+    Raises `MalformedMandateConfigError` if `mapping` is not a mapping, if
+    its `rules` key is missing or not a sequence, or if any individual
+    rule entry has the wrong shape (see this module's own scope note
+    above for exactly what counts as "malformed" here vs. ticket 3.7a's
+    separate cross-rule contradiction detection). Lets a single rule's own
+    `MandateRule.__post_init__` `ValueError` propagate (wrapped with
+    mandate/rule context). Delegates rule-id-uniqueness and mandate-id
+    non-emptiness to `MandateSpec.__post_init__` itself (ticket 3.1,
+    unmodified) -- not re-validated here.
+    """
+    mandate_mapping = _require_mapping(mapping, what=f"MandateSpec({mandate_id!r})")
+
+    if "rules" not in mandate_mapping:
+        raise MalformedMandateConfigError(
+            f"MandateSpec({mandate_id!r}) mapping is missing required key 'rules': "
+            f"{mandate_mapping!r}"
+        )
+    raw_rules = mandate_mapping["rules"]
+    if not isinstance(raw_rules, Sequence) or isinstance(raw_rules, (str, bytes)):
+        raise MalformedMandateConfigError(
+            f"MandateSpec({mandate_id!r}).rules must be a sequence of rule mappings, "
+            f"got {type(raw_rules).__name__}"
+        )
+
+    rules = tuple(
+        _parse_rule(raw_rule, mandate_id=mandate_id, index=index)
+        for index, raw_rule in enumerate(raw_rules)
+    )
+    return MandateSpec(mandate_id=mandate_id, rules=rules)
+
+
+def mandate_rule_digest(spec: MandateSpec) -> str:
+    """A stable SHA-256 hex digest of `spec`'s rules -- TECH_SPEC.md §6.1's `mandate_rule_digest`.
+
+    Deterministic across repeated calls and across process runs: built
+    from `hashlib.sha256` over an explicit, content-derived string
+    representation of every rule (never Python's randomized-per-process
+    built-in `hash()`), mirroring `adapters/cache.py`'s own
+    `hashlib.sha256(raw.encode("utf-8")).hexdigest()` precedent.
+
+    Order-INSENSITIVE by design (see this module's own design note above):
+    each rule is serialised to `"id=...|type=...|limit=...|applies_to=..."`
+    and the resulting strings are sorted before joining and hashing, so
+    reordering the same set of rules never changes the digest. The digest
+    changes if any one rule's `id`/`type`/`limit`/`applies_to` changes, or
+    if a rule is added or removed, and is identical for two independently
+    constructed `MandateSpec`s with identical rule content regardless of
+    construction order.
+    """
+    rule_reprs = sorted(
+        f"id={rule.id}|type={rule.type.value}|limit={rule.limit!r}|applies_to={rule.applies_to}"
+        for rule in spec.rules
+    )
+    raw = "\n".join(rule_reprs)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
