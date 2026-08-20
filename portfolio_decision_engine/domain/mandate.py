@@ -588,6 +588,170 @@ def mandate_spec_from_mapping(mandate_id: str, mapping: Any) -> MandateSpec:
     return MandateSpec(mandate_id=mandate_id, rules=rules)
 
 
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.3 -- ComplianceReport / evaluate_mandate
+# =============================================================================
+#
+# TECH_SPEC.md §4 STAGE 5 CHECK MANDATE. Acceptance criterion: "Rules
+# evaluate correctly against hand-checked weights."
+#
+# Everything below this line is ticket 3.3's addition. Nothing above this
+# point (RuleType, RuleStatus, RuleTickerNotFound, RuleEvaluation,
+# MandateRule, MandateSpec, MalformedMandateConfigError,
+# mandate_spec_from_mapping, mandate_rule_digest) is modified by it.
+#
+# --- Scope: what this ticket is, and is not -------------------------------
+#
+# Ticket 3.1 already built the single-rule outcome (`MandateRule.evaluate`
+# -> `RuleEvaluation`). This ticket's own job is narrower than STAGE 5's
+# full contract: bundle every rule's own already-working evaluation into
+# one whole-mandate report for a given `(MandateSpec, Weights)` pair --
+# mirroring this codebase's established "bundle every individual result
+# into one report" pattern (`domain/quality.py`'s `CheckResult`/
+# `DataQualityReport`, ticket 2.5; `TickerCoverage`/`HistoryCoverageReport`,
+# ticket 2.7). It deliberately does NOT build:
+#
+#   - The deterministic contradiction scan ("inverted bounds *
+#     Sigma(lower bounds) > 1 * Sigma(upper bounds) < 1") -- STAGE 6,
+#     BUILD_BACKLOG.md ticket 3.7a, explicitly and separately scoped.
+#   - A distinct `MandateFeasibilityFlag` concept. BUILD_BACKLOG.md's own
+#     later tickets (3.7a "detect rules referencing unknown tickers /
+#     contradiction scan", 3.7b "general infeasibility reporting -- where
+#     the SOLVER reports infeasible", 3.7c "no silent relaxation") tie
+#     "feasibility" specifically to the deterministic contradiction scan
+#     and the solver's own outcome (ticket 3.4+), not to plain per-rule
+#     compliance evaluation against one already-known `Weights` instance.
+#     There is nothing solver- or contradiction-shaped for THIS ticket's
+#     own narrow scope to flag: evaluating already-fixed weights against a
+#     rule set answers "is this portfolio compliant", never "does a
+#     compliant portfolio exist at all" (that second question is what
+#     `MandateFeasibilityFlag` is actually for, per STAGE 5's OUTPUT row
+#     naming it separately from `ComplianceReport`). No feasibility flag
+#     is added here; a future STAGE 5 pipeline ticket that also owns
+#     3.7a/3.4 is where that concept genuinely belongs.
+#   - The full STAGE 5 pipeline stage (`pipeline/` remains untouched) --
+#     no `StageResult`, no stage wiring.
+#
+# --- Design: RuleTickerNotFound is left to PROPAGATE, not caught here -----
+#
+# TECH_SPEC.md §4 STAGE 5's own FAILURE CONDITION treats "a rule
+# references a ticker or group absent from the universe" as a FAIL for
+# the *whole* CHECK_MANDATE stage, not a per-rule BREACH. `evaluate_mandate`
+# below does not catch `MandateRule.evaluate`'s own `RuleTickerNotFound`
+# (ticket 3.1, unmodified) -- it lets it propagate uncaught. A future
+# STAGE 5 pipeline ticket is responsible for catching it and converting it
+# into `StageResult(FAIL, ...)`. This is the narrower, more conservative
+# of the two reasonable designs (the other being: catch it and represent
+# it structurally inside `ComplianceReport` itself, distinct from an
+# ordinary BREACH). Reasons for choosing propagation, specifically at
+# this ticket's own scope:
+#
+#   1. This ticket's own acceptance criterion is narrowly "rules evaluate
+#      correctly against hand-checked weights" -- not "STAGE 5's full
+#      failure taxonomy is implemented". Building a second, novel
+#      failure-representation shape inside `ComplianceReport` to carry a
+#      FAIL that is not itself a rule outcome would be scope beyond what
+#      an "S"-effort ticket's own AC asks for.
+#   2. It is consistent with ticket 3.1's own already-reviewed precedent:
+#      `RuleTickerNotFound`'s docstring is explicit that a rule which
+#      "cannot actually be evaluated against the given weights must fail
+#      loudly ... not report a fabricated verdict" -- inventing a
+#      structural "this rule silently didn't evaluate" field inside a
+#      report that otherwise always carries genuine PASS/BREACH verdicts
+#      would itself be a step toward exactly the fabricated-verdict
+#      pattern that exception was built to prevent.
+#   3. It keeps the STAGE 5 FAIL/WARN distinction where TECH_SPEC.md §4
+#      already draws it: FAIL is a whole-stage outcome (a `StageResult`
+#      concept that does not exist in `domain/` yet -- `pipeline/` is
+#      still an untouched placeholder), whereas everything
+#      `ComplianceReport` carries below is a WARN-shaped, per-rule
+#      PASS/BREACH outcome. Mixing a stage-level FAIL signal into a
+#      report type that has no stage-level vocabulary yet would pre-empt
+#      that future ticket's own design, not merely implement it early.
+#
+# Proven directly by `test_mandate.py`'s
+# `test_evaluate_mandate_lets_rule_ticker_not_found_propagate_uncaught`.
+
+
+@dataclass(frozen=True)
+class ComplianceReport:
+    """One `MandateSpec`'s worth of `RuleEvaluation`s, for one specific `Weights` -- STAGE 5 OUTPUT.
+
+    Mirrors `domain/quality.py`'s `DataQualityReport`/`HistoryCoverageReport`
+    "bundle every individual result into one report" shape.
+
+    - `mandate_id`: the `MandateSpec.mandate_id` this report was produced
+      from.
+    - `rule_digest`: `mandate_rule_digest(spec)` -- STAGE 5's own LOGGED
+      clause names "mandate id and rule digest" together. Computed by
+      `evaluate_mandate` via ticket 3.2's `mandate_rule_digest`, never
+      re-derived independently here, so it cannot drift from the single
+      canonical digest derivation.
+    - `evaluations`: one `RuleEvaluation` per rule in the originating
+      `MandateSpec.rules`, in the same order -- never omitting a rule,
+      mirroring every prior `*Report` type's "never silently drop an
+      entry" discipline in this codebase (`DataQualityReport.results`,
+      `HistoryCoverageReport.coverage`).
+    """
+
+    mandate_id: str
+    rule_digest: str
+    evaluations: tuple[RuleEvaluation, ...]
+
+    def __post_init__(self) -> None:
+        if not self.mandate_id.strip():
+            raise ValueError("ComplianceReport.mandate_id must be non-empty")
+        if not self.rule_digest.strip():
+            raise ValueError("ComplianceReport.rule_digest must be non-empty")
+        rule_ids = [evaluation.rule_id for evaluation in self.evaluations]
+        if len(set(rule_ids)) != len(rule_ids):
+            duplicates = sorted({rid for rid in rule_ids if rule_ids.count(rid) > 1})
+            raise ValueError(
+                f"ComplianceReport({self.mandate_id!r}): evaluations' rule_ids "
+                f"must be unique, found duplicate(s) {duplicates!r} in {rule_ids!r}"
+            )
+
+    @property
+    def breach_count(self) -> int:
+        """How many of `evaluations` are `RuleStatus.BREACH` -- `0` for a fully compliant one."""
+        return sum(1 for evaluation in self.evaluations if evaluation.status is RuleStatus.BREACH)
+
+    @property
+    def is_compliant(self) -> bool:
+        """Whether every rule in this report PASSed -- `breach_count == 0`."""
+        return self.breach_count == 0
+
+    def for_rule(self, rule_id: str) -> RuleEvaluation:
+        """The single `RuleEvaluation` for `rule_id`. Raises `KeyError` if not present."""
+        for evaluation in self.evaluations:
+            if evaluation.rule_id == rule_id:
+                return evaluation
+        raise KeyError(f"no RuleEvaluation for rule_id={rule_id!r} in this ComplianceReport")
+
+
+def evaluate_mandate(spec: MandateSpec, weights: Weights) -> ComplianceReport:
+    """Evaluate every rule in `spec` against `weights` and bundle the results -- STAGE 5 PROCESS.
+
+    Calls `MandateRule.evaluate(weights)` (ticket 3.1, unmodified) on
+    every rule in `spec.rules`, in order, and bundles the results into a
+    `ComplianceReport`. Never omits a rule: `len(result.evaluations) ==
+    len(spec.rules)`, always.
+
+    Does NOT catch `RuleTickerNotFound` -- see this module's own "Design:
+    RuleTickerNotFound is left to PROPAGATE" note above for the full
+    reasoning. A rule whose `applies_to` names a ticker absent from
+    `weights` raises uncaught out of this function; a future STAGE 5
+    pipeline ticket is responsible for catching it and converting it into
+    `StageResult(FAIL, ...)`.
+    """
+    evaluations = tuple(rule.evaluate(weights) for rule in spec.rules)
+    return ComplianceReport(
+        mandate_id=spec.mandate_id,
+        rule_digest=mandate_rule_digest(spec),
+        evaluations=evaluations,
+    )
+
+
 def mandate_rule_digest(spec: MandateSpec) -> str:
     """A stable SHA-256 hex digest of `spec`'s rules -- TECH_SPEC.md §6.1's `mandate_rule_digest`.
 

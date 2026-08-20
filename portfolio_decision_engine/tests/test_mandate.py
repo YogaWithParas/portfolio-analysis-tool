@@ -22,6 +22,7 @@ import pytest
 
 from portfolio_decision_engine.domain.mandate import (
     WILDCARD_SCOPE,
+    ComplianceReport,
     MalformedMandateConfigError,
     MandateRule,
     MandateSpec,
@@ -29,6 +30,7 @@ from portfolio_decision_engine.domain.mandate import (
     RuleStatus,
     RuleTickerNotFound,
     RuleType,
+    evaluate_mandate,
     mandate_rule_digest,
     mandate_spec_from_mapping,
 )
@@ -828,3 +830,235 @@ def test_mandate_rule_digest_differs_between_mandates_with_disjoint_rule_content
     )
 
     assert mandate_rule_digest(spec_a) != mandate_rule_digest(spec_b)
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.3 -- ComplianceReport / evaluate_mandate
+#
+# Acceptance criterion (verbatim): "Rules evaluate correctly against
+# hand-checked weights." balanced-mandate-v1's own two rules (MAX_POSITION
+# = position_upper_bound/0.25/"*", MIN_POSITION = position_lower_bound/
+# 0.00/"*") are reused throughout, matching TECH_SPEC.md §3.3's own worked
+# example and the real committed config/mandates.yaml.
+# =============================================================================
+
+
+def _balanced_mandate_v1_spec() -> MandateSpec:
+    """TECH_SPEC.md §3.3's own worked example, constructed directly (not loaded)."""
+    return MandateSpec(
+        mandate_id="balanced-mandate-v1",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION",
+                type=RuleType.POSITION_UPPER_BOUND,
+                limit=0.25,
+                applies_to=WILDCARD_SCOPE,
+            ),
+            MandateRule(
+                id="MIN_POSITION",
+                type=RuleType.POSITION_LOWER_BOUND,
+                limit=0.00,
+                applies_to=WILDCARD_SCOPE,
+            ),
+        ),
+    )
+
+
+def test_evaluate_mandate_reports_all_pass_when_every_rule_passes() -> None:
+    """Hand-check: every weight is exactly 0.25 -- at MAX_POSITION's upper edge (inclusive
+    PASS) and comfortably above MIN_POSITION's 0.00 floor. breach_count == 0.
+    """
+    spec = _balanced_mandate_v1_spec()
+    weights = Weights({"AAPL": 0.25, "MSFT": 0.25, "GOOG": 0.25, "TSLA": 0.25})
+
+    report = evaluate_mandate(spec, weights)
+
+    assert report.mandate_id == "balanced-mandate-v1"
+    assert len(report.evaluations) == 2
+    assert report.for_rule("MAX_POSITION").status is RuleStatus.PASS
+    assert report.for_rule("MIN_POSITION").status is RuleStatus.PASS
+    assert report.breach_count == 0
+    assert report.is_compliant is True
+
+
+def test_evaluate_mandate_isolates_a_single_breaching_rule_without_affecting_the_other() -> None:
+    """Hand-check: AAPL=0.40, MSFT=0.30, GOOG=0.30 (sums to 1.00). Every weight is
+    positive, so MIN_POSITION (>= 0.00) passes for all three. Every weight exceeds
+    0.25, so MAX_POSITION breaches for all three, naming exactly {AAPL, MSFT, GOOG}.
+    """
+    spec = _balanced_mandate_v1_spec()
+    weights = Weights({"AAPL": 0.40, "MSFT": 0.30, "GOOG": 0.30})
+
+    report = evaluate_mandate(spec, weights)
+
+    max_evaluation = report.for_rule("MAX_POSITION")
+    assert max_evaluation.status is RuleStatus.BREACH
+    assert max_evaluation.affected_tickers == ("AAPL", "GOOG", "MSFT")
+
+    min_evaluation = report.for_rule("MIN_POSITION")
+    assert min_evaluation.status is RuleStatus.PASS
+    assert min_evaluation.affected_tickers == ()
+
+    assert report.breach_count == 1
+    assert report.is_compliant is False
+
+
+def test_evaluate_mandate_reports_multiple_simultaneous_breaches_naming_distinct_tickers() -> None:
+    """Hand-check: AAPL=-0.05, MSFT=0.80, GOOG=0.25 (sums to 1.00).
+    MAX_POSITION (weight > 0.25): AAPL=-0.05 no, MSFT=0.80 yes, GOOG=0.25 no (at the
+    inclusive edge) -- breaches, affected=("MSFT",).
+    MIN_POSITION (weight < 0.00): AAPL=-0.05 yes, MSFT=0.80 no, GOOG=0.25 no --
+    breaches, affected=("AAPL",).
+    Both rules breach simultaneously, each naming its own distinct offending ticker --
+    neither is dropped or merged into the other.
+    """
+    spec = _balanced_mandate_v1_spec()
+    weights = Weights({"AAPL": -0.05, "MSFT": 0.80, "GOOG": 0.25})
+
+    report = evaluate_mandate(spec, weights)
+
+    assert len(report.evaluations) == 2  # both rules present, none silently dropped
+    max_evaluation = report.for_rule("MAX_POSITION")
+    assert max_evaluation.status is RuleStatus.BREACH
+    assert max_evaluation.affected_tickers == ("MSFT",)
+
+    min_evaluation = report.for_rule("MIN_POSITION")
+    assert min_evaluation.status is RuleStatus.BREACH
+    assert min_evaluation.affected_tickers == ("AAPL",)
+
+    assert report.breach_count == 2
+    assert report.is_compliant is False
+
+
+def test_evaluate_mandate_never_omits_a_rule_in_every_scenario_above() -> None:
+    """Every rule in the MandateSpec has a corresponding RuleEvaluation, in every
+    scenario -- proven directly across all-pass, single-breach and double-breach
+    weight sets, in the same order as spec.rules.
+    """
+    spec = _balanced_mandate_v1_spec()
+    weight_sets = (
+        Weights({"AAPL": 0.25, "MSFT": 0.25, "GOOG": 0.25, "TSLA": 0.25}),
+        Weights({"AAPL": 0.40, "MSFT": 0.30, "GOOG": 0.30}),
+        Weights({"AAPL": -0.05, "MSFT": 0.80, "GOOG": 0.25}),
+    )
+
+    for weights in weight_sets:
+        report = evaluate_mandate(spec, weights)
+        assert [evaluation.rule_id for evaluation in report.evaluations] == [
+            rule.id for rule in spec.rules
+        ]
+        assert tuple(evaluation.rule_id for evaluation in report.evaluations) == (
+            "MAX_POSITION",
+            "MIN_POSITION",
+        )
+
+
+def test_evaluate_mandate_rule_digest_matches_independently_computed_mandate_rule_digest() -> None:
+    """rule_digest is genuinely derived from mandate_rule_digest(spec), not a separately
+    hardcoded/duplicated value -- proven by comparing against an independent call.
+    """
+    spec = _balanced_mandate_v1_spec()
+    weights = Weights({"AAPL": 0.25, "MSFT": 0.75})
+
+    report = evaluate_mandate(spec, weights)
+
+    assert report.rule_digest == mandate_rule_digest(spec)
+
+
+def test_evaluate_mandate_lets_rule_ticker_not_found_propagate_uncaught() -> None:
+    """Design decision (documented in domain/mandate.py): a specific-ticker rule
+    naming a ticker absent from the given Weights is NOT caught/converted into a
+    structural field on ComplianceReport -- it propagates uncaught out of
+    evaluate_mandate, exactly as MandateRule.evaluate itself already raises it
+    (ticket 3.1, unmodified). A future STAGE 5 pipeline ticket converts this into
+    StageResult(FAIL, ...).
+    """
+    spec = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_TSLA", type=RuleType.POSITION_UPPER_BOUND, limit=0.25, applies_to="TSLA"
+            ),
+        ),
+    )
+    weights = Weights({"AAPL": 0.5, "MSFT": 0.5})  # TSLA absent
+
+    with pytest.raises(RuleTickerNotFound):
+        evaluate_mandate(spec, weights)
+
+
+def test_evaluate_mandate_composes_end_to_end_with_the_real_loaded_balanced_mandate_v1() -> None:
+    """Loads the real, committed config/mandates.yaml via adapters/mandates.py's
+    load_mandate (ticket 3.2) and evaluates it against hand-checked weights (ticket
+    3.1's evaluate(), bundled by this ticket's evaluate_mandate) -- proving the full
+    3.1 -> 3.2 -> 3.3 composition works end-to-end, not merely against directly
+    hand-constructed MandateSpec objects.
+
+    Hand-check: AAPL=0.30, MSFT=0.35, GOOG=0.35 (sums to 1.00). Every weight exceeds
+    MAX_POSITION's 0.25 ceiling -> BREACH naming all three. Every weight is positive,
+    comfortably above MIN_POSITION's 0.00 floor -> PASS.
+    """
+    from portfolio_decision_engine.adapters.mandates import load_mandate
+
+    spec = load_mandate("balanced-mandate-v1")
+    weights = Weights({"AAPL": 0.30, "MSFT": 0.35, "GOOG": 0.35})
+
+    report = evaluate_mandate(spec, weights)
+
+    assert report.mandate_id == "balanced-mandate-v1"
+    assert report.rule_digest == mandate_rule_digest(spec)
+    assert len(report.evaluations) == 2
+
+    max_evaluation = report.for_rule("MAX_POSITION")
+    assert max_evaluation.status is RuleStatus.BREACH
+    assert max_evaluation.affected_tickers == ("AAPL", "GOOG", "MSFT")
+
+    min_evaluation = report.for_rule("MIN_POSITION")
+    assert min_evaluation.status is RuleStatus.PASS
+
+
+# --- ComplianceReport: convenience accessors and construction invariants ----
+
+
+def test_compliance_report_for_rule_raises_key_error_for_unknown_rule_id() -> None:
+    spec = _balanced_mandate_v1_spec()
+    weights = Weights({"AAPL": 0.25, "MSFT": 0.75})
+
+    report = evaluate_mandate(spec, weights)
+
+    with pytest.raises(KeyError):
+        report.for_rule("NOT_A_REAL_RULE_ID")
+
+
+def test_compliance_report_rejects_empty_mandate_id() -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        ComplianceReport(mandate_id="", rule_digest="abc123", evaluations=())
+
+
+def test_compliance_report_rejects_empty_rule_digest() -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        ComplianceReport(mandate_id="test-mandate", rule_digest="", evaluations=())
+
+
+def test_compliance_report_rejects_duplicate_rule_ids_across_evaluations() -> None:
+    duplicate_evaluation = RuleEvaluation(
+        rule_id="MAX_POSITION",
+        status=RuleStatus.PASS,
+        measured_value={"AAPL": 0.10},
+        limit=0.25,
+        affected_tickers=(),
+    )
+    with pytest.raises(ValueError, match="unique"):
+        ComplianceReport(
+            mandate_id="test-mandate",
+            rule_digest="abc123",
+            evaluations=(duplicate_evaluation, duplicate_evaluation),
+        )
+
+
+def test_compliance_report_is_compliant_true_and_breach_count_zero_when_no_evaluations() -> None:
+    """An empty evaluations tuple is vacuously compliant -- 0 breaches out of 0 rules."""
+    report = ComplianceReport(mandate_id="test-mandate", rule_digest="abc123", evaluations=())
+
+    assert report.breach_count == 0
+    assert report.is_compliant is True
