@@ -884,3 +884,235 @@ def sharpe_ratio(
         raise PortfolioMetricError(f"Sharpe ratio is non-finite ({value!r})")
 
     return PortfolioSharpeRatio(value=value, risk_free_rate=risk_free_rate)
+
+
+# ============================================================================
+# --- BUILD_BACKLOG.md ticket 1.7 -- Risk contribution: marginal & component
+# ============================================================================
+#
+# TECH_SPEC.md §4 STAGE 4 ANALYZE PROCESS: "... marginal risk contribution
+# (Sigma w)/sigma and component contribution w [dot] MCR ...". MVP_SPEC.md
+# AC-5: "Risk contributions sum to total portfolio volatility within
+# tolerance | Internal-consistency test." This section implements exactly
+# that slice of STAGE 4's logic -- ranking holdings by risk contribution,
+# HHI/effective N, and the weight-versus-risk divergence are explicitly out
+# of this ticket's scope (ticket 1.7's own backlog text is "Risk
+# contribution -- marginal and component", not the full STAGE 4 PROCESS
+# list; HHI/effective N is ticket 1.8).
+#
+# The math (restated from the ticket brief, not merely taken on faith):
+# marginal risk contribution is the vector MCR = (Sigma w) / sigma (Sigma
+# the annualised covariance matrix, w the weight vector, sigma the scalar
+# portfolio volatility -- one MCR value per ticker). Component contribution
+# is the elementwise product component_i = w_i * MCR_i -- also one value
+# per ticker. The reconciliation identity sum_i(component_i) == sigma holds
+# *exactly* in real arithmetic: portfolio volatility sigma(w) =
+# sqrt(w^T . Sigma . w) is positively homogeneous of degree 1 in w (scaling
+# every weight by a constant k scales sigma by exactly k), so Euler's
+# theorem gives w^T . MCR = w^T . (Sigma w)/sigma = (w^T . Sigma . w)/sigma
+# = sigma^2/sigma = sigma. In floating point this holds to a very tight
+# tolerance rather than exactly -- hence AC-5's "within tolerance"
+# (1e-9 here), not exact equality.
+#
+# Already-computed sigma, not recomputed: `marginal_risk_contribution` and
+# `component_risk_contribution` both take an already-computed
+# `PortfolioVolatility` as a parameter (mirroring `sharpe_ratio`'s (ticket
+# 1.6) "already-computed scalar, not recomputed" discipline) -- so the
+# reconciliation check genuinely reconciles against the same sigma that
+# was actually used to derive MCR, rather than silently recomputing a
+# possibly-different volatility from `weights`/`sigma` a second time.
+#
+# Alignment: both functions validate their own ticker-label inputs via
+# `Weights.for_universe(other.tickers, weights.as_dict())` -- the identical
+# validating-construction call `portfolio_expected_return`/
+# `portfolio_volatility` (ticket 1.6) already use -- raising
+# `UniverseMismatch` on any mismatch, per STAGE 4's FAILURE CONDITION
+# "weight labels do not match mu/Sigma labels exactly".
+#
+# `MarginalRiskContribution`/`ComponentRiskContribution` are ticker-labelled,
+# one value per ticker, addressed only by ticker string -- the same shape
+# `ExpectedReturns` (ticket 1.3) already establishes on `TickerLabelled`
+# (`domain/portfolio.py`), reused here rather than inventing a parallel
+# mechanism. Neither carries a `.convention` class attribute: risk
+# contribution has no entry of its own in `conventions.py`'s TECH_SPEC.md
+# §2 register (unlike `RET_ARITH_ANN`/`VOL_ANN`/`COV_LW_ANN`/`SHARPE`,
+# which do) -- inventing one here would restate a definition the
+# conventions register does not actually contain, which is exactly the
+# duplication `conventions.py`'s own docstring warns against.
+#
+# `RiskContributionReconciliationError` (not `PortfolioMetricError`) is
+# raised when the reconciliation check itself fails. `PortfolioMetricError`
+# (ticket 1.6)'s own docstring scopes it to "a portfolio-level metric is
+# zero-volatility or non-finite" -- a check on a single computed value in
+# isolation. The reconciliation check here is a different failure mode: an
+# internal cross-check between two independently-derived quantities
+# (a summed vector vs. a separately-computed scalar) that Euler's theorem
+# guarantees agree for well-formed input -- mirroring
+# `CovarianceIntegrityError`'s precedent (ticket 1.5) for a defensive,
+# should-never-happen check on a computed result's own internal
+# consistency, per TECH_SPEC.md §9's "a crash is preferable to a wrong
+# number". `PortfolioMetricError` is still used for this section's other,
+# genuinely-in-scope non-finite/zero-volatility guards, since those are
+# exactly the failure mode it already covers.
+
+# Tolerance for the AC-5 reconciliation check: the maximum permitted
+# |sum_i(component_i) - sigma| before component risk contributions are
+# flagged as failing to reconcile with total portfolio volatility. Per
+# MVP_SPEC.md AC-5's own wording ("within tolerance") and the ticket
+# brief's explicit "(hence the acceptance criterion's 1e-9, not exact
+# equality)".
+_RISK_CONTRIBUTION_RECONCILIATION_TOLERANCE = 1e-9
+
+
+class RiskContributionReconciliationError(ValueError):
+    """Raised when component risk contributions fail to sum to total volatility.
+
+    MVP_SPEC.md AC-5 / TECH_SPEC.md §4 STAGE 4 FAILURE CONDITION:
+    "component risk contributions do not sum to total volatility within
+    tolerance." Deliberately not `PortfolioMetricError` -- see this
+    module's ticket 1.7 section docstring for why that existing type's own
+    scope (a single computed value being zero-volatility or non-finite)
+    does not fit this failure mode, which is instead an internal
+    cross-check between two independently-derived quantities, mirroring
+    `CovarianceIntegrityError`'s precedent (ticket 1.5).
+    """
+
+
+class MarginalRiskContribution(TickerLabelled):
+    """Ticker-labelled marginal risk contribution MCR = (Sigma . w) / sigma.
+
+    One value per ticker: the rate of change of total portfolio volatility
+    per unit change in that ticker's weight, holding Sigma fixed
+    (TECH_SPEC.md §4 STAGE 4 PROCESS: "marginal risk contribution
+    (Sigma w)/sigma"). Addressed only by ticker string
+    (`mcr['AAPL']`) -- shares its `TickerLabelled` base
+    (`domain/portfolio.py`) with `Weights`/`Holdings`/`ExpectedReturns`,
+    never a positional list.
+    """
+
+
+class ComponentRiskContribution(TickerLabelled):
+    """Ticker-labelled component risk contribution component_i = w_i * MCR_i.
+
+    One value per ticker; `sum(component_risk_contribution.values())`
+    equals total portfolio volatility sigma to within
+    `_RISK_CONTRIBUTION_RECONCILIATION_TOLERANCE` (1e-9) -- MVP_SPEC.md
+    AC-5 -- a check genuinely enforced by `component_risk_contribution()`
+    at construction time (raising `RiskContributionReconciliationError` if
+    it somehow fails), not merely documented as "should hold
+    mathematically". Addressed only by ticker string, never a positional
+    list -- same `TickerLabelled` base as `MarginalRiskContribution` above.
+    """
+
+
+def marginal_risk_contribution(
+    weights: Weights,
+    sigma: CovarianceMatrix,
+    volatility: PortfolioVolatility,
+) -> MarginalRiskContribution:
+    """MCR = (Sigma . w) / sigma, aligned to `weights` by ticker label.
+
+    `weights.tickers` must exactly match `sigma.tickers`; a mismatch
+    raises `UniverseMismatch` (via `Weights.for_universe`), per
+    TECH_SPEC.md §4 STAGE 4's FAILURE CONDITION "weight labels do not
+    match mu/Sigma labels exactly" -- the identical mechanism
+    `portfolio_volatility` (ticket 1.6) already uses.
+
+    `volatility` is the *already-computed* `PortfolioVolatility` for this
+    same `weights`/`sigma` pair -- not recomputed here -- so the
+    denominator genuinely matches the sigma the caller actually used,
+    mirroring `sharpe_ratio`'s (ticket 1.6) "already-computed scalar, not
+    recomputed" discipline.
+
+    Raises `PortfolioMetricError` if `volatility.value` is zero or
+    non-finite (re-defends the same STAGE 4 FAILURE CONDITION
+    `portfolio_volatility()` already checks, in case a caller constructs a
+    `PortfolioVolatility` directly), or if any resulting MCR entry is
+    non-finite.
+    """
+    # Validates weights.tickers == sigma.tickers exactly; raises
+    # UniverseMismatch on mismatch.
+    Weights.for_universe(sigma.tickers, weights.as_dict())
+
+    volatility_value = volatility.value
+    if not np.isfinite(volatility_value) or volatility_value <= 0.0:
+        raise PortfolioMetricError(
+            f"portfolio volatility is zero or non-finite ({volatility_value!r}) "
+            "-- marginal risk contribution is undefined for a zero-volatility "
+            "portfolio"
+        )
+
+    tickers = weights.tickers
+    weight_vector = np.array([weights[ticker] for ticker in tickers], dtype=float)
+    sigma_matrix = np.array(
+        [[sigma[ticker_i, ticker_j] for ticker_j in tickers] for ticker_i in tickers],
+        dtype=float,
+    )
+    sigma_w = sigma_matrix @ weight_vector
+    mcr_vector = sigma_w / volatility_value
+
+    if not np.all(np.isfinite(mcr_vector)):
+        raise PortfolioMetricError(
+            f"marginal risk contribution contains a non-finite entry "
+            f"({mcr_vector!r}) -- check weights and Sigma for NaN/inf entries"
+        )
+
+    return MarginalRiskContribution(
+        {ticker: float(value) for ticker, value in zip(tickers, mcr_vector, strict=True)}
+    )
+
+
+def component_risk_contribution(
+    weights: Weights,
+    marginal: MarginalRiskContribution,
+    volatility: PortfolioVolatility,
+) -> ComponentRiskContribution:
+    """component_i = w_i * MCR_i, aligned to `weights` by ticker label.
+
+    `weights.tickers` must exactly match `marginal.tickers`; a mismatch
+    raises `UniverseMismatch` (via `Weights.for_universe`) -- the same
+    label-alignment discipline every other portfolio-level function in
+    this module (`portfolio_expected_return`, `portfolio_volatility`,
+    `marginal_risk_contribution`) already applies.
+
+    `volatility` is the *already-computed* `PortfolioVolatility` this
+    `marginal` was itself derived against (not recomputed) -- passed here
+    so this function can perform the AC-5-mandated reconciliation check:
+    `sum_i(component_i)` must equal `volatility.value` to within
+    `_RISK_CONTRIBUTION_RECONCILIATION_TOLERANCE` (1e-9). This holds
+    *exactly* in real arithmetic by Euler's theorem for a
+    positively-homogeneous-degree-1 function (see this module's ticket 1.7
+    section docstring) -- a genuine, exercised check performed every time
+    this function runs, not merely documented as something that should be
+    true. Raises `RiskContributionReconciliationError` if it fails.
+
+    Raises `PortfolioMetricError` if any resulting component entry is
+    non-finite.
+    """
+    # Validates weights.tickers == marginal.tickers exactly; raises
+    # UniverseMismatch on mismatch.
+    Weights.for_universe(marginal.tickers, weights.as_dict())
+
+    tickers = weights.tickers
+    component_values = {ticker: weights[ticker] * marginal[ticker] for ticker in tickers}
+
+    if not all(np.isfinite(value) for value in component_values.values()):
+        raise PortfolioMetricError(
+            f"component risk contribution contains a non-finite entry "
+            f"({component_values!r}) -- check weights and marginal risk "
+            "contribution for NaN/inf entries"
+        )
+
+    total_component = float(sum(component_values.values()))
+    volatility_value = volatility.value
+    reconciliation_error = abs(total_component - volatility_value)
+
+    if reconciliation_error > _RISK_CONTRIBUTION_RECONCILIATION_TOLERANCE:
+        raise RiskContributionReconciliationError(
+            "component risk contributions do not sum to total portfolio "
+            f"volatility within {_RISK_CONTRIBUTION_RECONCILIATION_TOLERANCE!r} "
+            f"(sum={total_component!r}, volatility={volatility_value!r}, "
+            f"difference={reconciliation_error!r})"
+        )
+
+    return ComponentRiskContribution(component_values)

@@ -62,19 +62,24 @@ from portfolio_decision_engine.domain.analytics import (
     SHARPE,
     TRADING_DAYS,
     VOL_ANN,
+    ComponentRiskContribution,
     CovarianceIntegrityError,
     CovarianceMatrix,
     ExpectedReturns,
+    MarginalRiskContribution,
     PortfolioExpectedReturn,
     PortfolioMetricError,
     PortfolioSharpeRatio,
     PortfolioVolatility,
     RealizedCAGR,
     ReturnSet,
+    RiskContributionReconciliationError,
+    component_risk_contribution,
     covariance_matrix,
     daily_rebalanced_portfolio_returns,
     daily_simple_returns,
     expected_returns,
+    marginal_risk_contribution,
     portfolio_expected_return,
     portfolio_volatility,
     realized_cagr,
@@ -1305,3 +1310,268 @@ def test_portfolio_expected_return_records_the_ret_arith_ann_convention_by_ident
     """`PortfolioExpectedReturn.convention` is the actual `RET_ARITH_ANN` object (TECH_SPEC.md §2:
     portfolio expected return is w^T.mu using RET_ARITH_ANN's mu)."""
     assert PortfolioExpectedReturn.convention is conventions.RET_ARITH_ANN
+
+
+# ============================================================================
+# Ticket 1.7 -- Risk contribution: marginal and component
+# ============================================================================
+#
+# AC-5 (MVP_SPEC.md): "Risk contributions sum to total portfolio volatility
+# within tolerance | Internal-consistency test."
+#
+# Reuses the exact same 3-ticker hand-computable example ticket 1.6's
+# section above already establishes (weights A=0.5/B=0.3/C=0.2; mu; Sigma),
+# via the same `_reference_weights()`/`_reference_mu()`/`_reference_sigma()`
+# helpers -- Sigma . w was already hand-derived there (rows 0.023, 0.036,
+# 0.0105) and w^T . Sigma . w = 0.0244 (Fraction(61, 2500)), so volatility
+# = sqrt(0.0244).
+#
+# MCR = (Sigma . w) / sigma, so:
+#     MCR_A = 0.023 / sigma,  MCR_B = 0.036 / sigma,  MCR_C = 0.0105 / sigma
+# component_i = w_i . MCR_i, so:
+#     component_A = 0.5 . 0.023 / sigma = 0.0115 / sigma
+#     component_B = 0.3 . 0.036 / sigma = 0.0108 / sigma
+#     component_C = 0.2 . 0.0105 / sigma = 0.0021 / sigma
+# sum(component) = (0.0115 + 0.0108 + 0.0021) / sigma = 0.0244 / sigma
+#                = sigma^2 / sigma = sigma  (Euler's theorem, see
+#                analytics.py's ticket 1.7 section docstring)
+#
+# 22. Hand-computed MCR / component vectors (via exact `Fraction`
+#     arithmetic for the Sigma.w numerators, matching ticket 1.6's own
+#     exact `w^T.Sigma.w`) match to 1e-9, and their sum matches the
+#     hand-computed sigma.
+# 23. Ticker-label mismatch raises `UniverseMismatch` for both functions.
+# 24. The reconciliation check genuinely fires: an artificially
+#     inconsistent `MarginalRiskContribution` (constructed directly, the
+#     way ticket 1.5/1.6 constructed `CovarianceMatrix`/`ExpectedReturns`
+#     directly for control) whose weighted sum does not equal the paired
+#     `PortfolioVolatility` raises `RiskContributionReconciliationError`.
+# 25. Genuinely ticker-labelled, never positional.
+# 26. Defensive non-finite/zero-volatility guards; exception-type checks.
+
+
+def _exact_reference_sigma_w() -> dict[str, Fraction]:
+    """Sigma . w for the ticket 1.6 reference example, as exact `Fraction`s per ticker.
+
+    Independently re-derived here (not reused from any implementation
+    call) from the same exact Sigma/w fractions `_exact_reference_wt_sigma_w`
+    (ticket 1.6 section) already uses internally.
+    """
+    w = {"A": Fraction(1, 2), "B": Fraction(3, 10), "C": Fraction(1, 5)}
+    sigma = {
+        ("A", "A"): Fraction(1, 25),
+        ("A", "B"): Fraction(1, 100),
+        ("A", "C"): Fraction(0),
+        ("B", "A"): Fraction(1, 100),
+        ("B", "B"): Fraction(9, 100),
+        ("B", "C"): Fraction(1, 50),
+        ("C", "A"): Fraction(0),
+        ("C", "B"): Fraction(1, 50),
+        ("C", "C"): Fraction(9, 400),
+    }
+    return {
+        ti: sum((sigma[ti, tj] * w[tj] for tj in _PORTFOLIO_METRIC_TICKERS), start=Fraction(0))
+        for ti in _PORTFOLIO_METRIC_TICKERS
+    }
+
+
+# --- 22. Hand-computed MCR / component vectors, and their sum -------------
+
+
+def test_marginal_and_component_risk_contribution_match_a_hand_computed_reference() -> None:
+    """AC-5: hand-computed MCR/component vectors match; their sum matches hand-computed sigma."""
+    exact_sigma_w = _exact_reference_sigma_w()
+    assert exact_sigma_w["A"] == Fraction(23, 1000)  # == 0.023, sanity-check
+    assert exact_sigma_w["B"] == Fraction(36, 1000)  # == 0.036, sanity-check
+    assert exact_sigma_w["C"] == Fraction(21, 2000)  # == 0.0105, sanity-check
+
+    exact_variance = _exact_reference_wt_sigma_w()
+    reference_volatility = math.sqrt(float(exact_variance))
+    reference_mcr = {
+        ticker: float(value) / reference_volatility for ticker, value in exact_sigma_w.items()
+    }
+    reference_weights = {"A": 0.5, "B": 0.3, "C": 0.2}
+    reference_component = {
+        ticker: reference_weights[ticker] * reference_mcr[ticker]
+        for ticker in _PORTFOLIO_METRIC_TICKERS
+    }
+
+    weights = _reference_weights()
+    sigma = _reference_sigma()
+    volatility = portfolio_volatility(weights, sigma)
+
+    mcr = marginal_risk_contribution(weights, sigma, volatility)
+    component = component_risk_contribution(weights, mcr, volatility)
+
+    assert isinstance(mcr, MarginalRiskContribution)
+    assert isinstance(component, ComponentRiskContribution)
+    for ticker in _PORTFOLIO_METRIC_TICKERS:
+        assert mcr[ticker] == pytest.approx(reference_mcr[ticker], abs=1e-9)
+        assert component[ticker] == pytest.approx(reference_component[ticker], abs=1e-9)
+
+    assert sum(component.values()) == pytest.approx(reference_volatility, abs=1e-9)
+    assert sum(component.values()) == pytest.approx(volatility.value, abs=1e-9)
+
+
+def test_component_risk_contribution_sums_to_total_volatility_within_1e_9() -> None:
+    """AC-5's literal wording: "Component contributions sum to total volatility within 1e-9"."""
+    weights = _reference_weights()
+    sigma = _reference_sigma()
+    volatility = portfolio_volatility(weights, sigma)
+
+    mcr = marginal_risk_contribution(weights, sigma, volatility)
+    component = component_risk_contribution(weights, mcr, volatility)
+
+    assert abs(sum(component.values()) - volatility.value) <= 1e-9
+
+
+# --- 23. Ticker-label mismatch raises UniverseMismatch ----------------------
+
+
+def test_marginal_risk_contribution_raises_universe_mismatch_for_mismatched_weight_sigma() -> None:
+    """`weights.tickers` != `sigma.tickers` raises `UniverseMismatch`, not a silent result."""
+    weights = Weights.for_universe(["A", "B"], {"A": 0.5, "B": 0.5})
+    frame = pd.DataFrame([[0.04, 0.01], [0.01, 0.09]], index=["A", "C"], columns=["A", "C"])
+    mismatched_sigma = CovarianceMatrix(
+        frame,
+        shrinkage_intensity=0.0,
+        condition_number=1.0,
+        smallest_eigenvalue=0.03,
+        is_symmetric=True,
+        is_psd=True,
+    )
+    volatility = PortfolioVolatility(value=0.2)
+
+    with pytest.raises(UniverseMismatch):
+        marginal_risk_contribution(weights, mismatched_sigma, volatility)
+
+
+def test_component_risk_contribution_raises_universe_mismatch_for_mismatched_weight_marginal() -> (
+    None
+):
+    """`weights.tickers` != `marginal.tickers` raises `UniverseMismatch`, not a silent sum."""
+    weights = Weights.for_universe(["A", "B"], {"A": 0.5, "B": 0.5})
+    mismatched_marginal = MarginalRiskContribution({"A": 0.1, "C": 0.2})
+    volatility = PortfolioVolatility(value=0.2)
+
+    with pytest.raises(UniverseMismatch):
+        component_risk_contribution(weights, mismatched_marginal, volatility)
+
+
+# --- 24. The reconciliation check genuinely fires ---------------------------
+
+
+def test_component_risk_contribution_raises_reconciliation_error_for_an_inconsistent_scenario() -> (
+    None
+):
+    """A deliberately inconsistent MCR/volatility pair -- constructed directly, the way ticket
+    1.5/1.6 constructed `CovarianceMatrix`/`ExpectedReturns` directly for control -- makes the
+    reconciliation check genuinely fire, proving it is a real, exercised guard and not merely
+    true-by-construction-and-never-tested.
+
+    Weights A=0.5, B=0.5; a directly-constructed `MarginalRiskContribution` of
+    A=1.0, B=1.0 gives sum(w_i . MCR_i) = 0.5*1.0 + 0.5*1.0 = 1.0. Pairing
+    this with a `PortfolioVolatility` of 5.0 (unrelated to how this MCR
+    would actually have been derived) makes the reconciliation identity
+    fail by 4.0 -- far outside the 1e-9 tolerance.
+    """
+    weights = Weights.for_universe(["A", "B"], {"A": 0.5, "B": 0.5})
+    inconsistent_marginal = MarginalRiskContribution({"A": 1.0, "B": 1.0})
+    inconsistent_volatility = PortfolioVolatility(value=5.0)
+
+    with pytest.raises(RiskContributionReconciliationError):
+        component_risk_contribution(weights, inconsistent_marginal, inconsistent_volatility)
+
+
+def test_component_risk_contribution_does_not_raise_when_consistent_within_tolerance() -> None:
+    """A genuinely consistent MCR/volatility pair (derived via the real functions) does not raise.
+
+    Directly complements the prior test: the reconciliation guard fires
+    for a genuinely inconsistent pair and does *not* fire for a genuine
+    (self-consistent) one -- ruling out a guard that is either a no-op or
+    one that raises unconditionally.
+    """
+    weights = _reference_weights()
+    sigma = _reference_sigma()
+    volatility = portfolio_volatility(weights, sigma)
+    mcr = marginal_risk_contribution(weights, sigma, volatility)
+
+    result = component_risk_contribution(weights, mcr, volatility)
+
+    assert isinstance(result, ComponentRiskContribution)
+
+
+def test_risk_contribution_reconciliation_error_is_a_typed_value_error_not_a_bare_exception() -> (
+    None
+):
+    """`RiskContributionReconciliationError` is a typed, specific exception (TECH_SPEC.md §9)."""
+    assert issubclass(RiskContributionReconciliationError, ValueError)
+    assert RiskContributionReconciliationError is not ValueError
+    assert RiskContributionReconciliationError is not Exception
+    assert RiskContributionReconciliationError is not PortfolioMetricError
+    assert RiskContributionReconciliationError is not UniverseMismatch
+
+
+# --- 25. Genuinely ticker-labelled, never positional -------------------------
+
+
+def test_marginal_and_component_risk_contribution_are_looked_up_by_ticker_string() -> None:
+    """`mcr['A']`/`component['A']` return A's own values, addressed only by ticker."""
+    weights = _reference_weights()
+    sigma = _reference_sigma()
+    volatility = portfolio_volatility(weights, sigma)
+    mcr = marginal_risk_contribution(weights, sigma, volatility)
+    component = component_risk_contribution(weights, mcr, volatility)
+
+    assert mcr.tickers == ("A", "B", "C")
+    assert component.tickers == ("A", "B", "C")
+    assert component["A"] == pytest.approx(weights["A"] * mcr["A"], abs=1e-12)
+
+
+def test_marginal_and_component_risk_contribution_have_no_positional_index_behaviour() -> None:
+    """`mcr[0]`/`component[0]` raise `KeyError`, mirroring `Weights`/`Holdings`/`ExpectedReturns`
+    (`domain/portfolio.py`)."""
+    weights = _reference_weights()
+    sigma = _reference_sigma()
+    volatility = portfolio_volatility(weights, sigma)
+    mcr = marginal_risk_contribution(weights, sigma, volatility)
+    component = component_risk_contribution(weights, mcr, volatility)
+
+    with pytest.raises(KeyError):
+        _ = mcr[0]  # type: ignore[index]
+    with pytest.raises(KeyError):
+        _ = component[0]  # type: ignore[index]
+
+
+# --- 26. Defensive non-finite / zero-volatility guards ----------------------
+
+
+def test_marginal_risk_contribution_raises_portfolio_metric_error_for_zero_volatility() -> None:
+    """A directly-constructed zero-volatility `PortfolioVolatility` must raise, not divide by
+    zero."""
+    weights = _reference_weights()
+    sigma = _reference_sigma()
+    zero_volatility = PortfolioVolatility(value=0.0)
+
+    with pytest.raises(PortfolioMetricError):
+        marginal_risk_contribution(weights, sigma, zero_volatility)
+
+
+def test_marginal_risk_contribution_raises_portfolio_metric_error_for_a_nan_sigma_entry() -> None:
+    """A NaN entry in Sigma must raise, not silently propagate into a NaN MCR."""
+    weights = Weights.for_universe(["A", "B"], {"A": 0.5, "B": 0.5})
+    nan_frame = pd.DataFrame(
+        [[0.04, float("nan")], [float("nan"), 0.09]], index=["A", "B"], columns=["A", "B"]
+    )
+    nan_sigma = CovarianceMatrix(
+        nan_frame,
+        shrinkage_intensity=0.0,
+        condition_number=1.0,
+        smallest_eigenvalue=0.0,
+        is_symmetric=True,
+        is_psd=True,
+    )
+    volatility = PortfolioVolatility(value=0.2)
+
+    with pytest.raises(PortfolioMetricError):
+        marginal_risk_contribution(weights, nan_sigma, volatility)
