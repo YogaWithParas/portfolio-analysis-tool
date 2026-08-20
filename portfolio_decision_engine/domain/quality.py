@@ -230,6 +230,30 @@ class QualityThresholds:
     - `cache_max_age`: the longest a served cache entry
       (`DataProvenance.cache_age`, ticket 2.4) may be before
       `check_cache_not_stale` WARNs. Default `timedelta(hours=24)`.
+    - `fail_coverage_ratio` / `warn_coverage_ratio`: BUILD_BACKLOG.md
+      ticket 2.8's `TickerCoverage.coverage_ratio` (ticket 2.7) bands --
+      see `check_coverage_ratio_meets_threshold`'s own docstring for the
+      exact `<`/`<=` boundary semantics. **Direction flip, read this
+      before touching either field**: `coverage_ratio`'s *good* direction
+      is `1.0` (fully covered), the *opposite* of `warn_missing_pct`/
+      `fail_missing_pct` above, where *bad* is high (a large missing
+      fraction). The correct validation ordering here is therefore
+      `0.0 <= fail_coverage_ratio <= warn_coverage_ratio <= 1.0` --
+      `fail_coverage_ratio` is the *lower* (worse) bound and
+      `warn_coverage_ratio` the *higher* (better) bound, the reverse of
+      `warn_missing_pct <= fail_missing_pct`'s ordering above. Defaults
+      `0.90`/`0.95` -- below 90% of a ticker's own eligible-window
+      expected observations is treated as materially incomplete; 90-95%
+      is worth flagging but not blocking.
+    - `min_observations_per_asset`: the fewest raw observations
+      (`TickerCoverage.observation_count`) a ticker may have before
+      `check_minimum_observations_per_asset` FAILs it, independent of its
+      `coverage_ratio` -- a short lookback window can produce a fine
+      ratio with too few actual data points to be statistically
+      meaningful. Default `60` -- roughly three trading months of daily
+      observations. `0` is accepted and means the floor is effectively
+      disabled (an observation count is always `>= 0`, so nothing can
+      ever be `< 0`); a negative value is rejected as meaningless.
     """
 
     max_gap_days: int = 5
@@ -238,6 +262,9 @@ class QualityThresholds:
     fail_missing_pct: float = 0.10
     outlier_sigma: float = 5.0
     cache_max_age: timedelta = field(default_factory=lambda: timedelta(hours=24))
+    fail_coverage_ratio: float = 0.90
+    warn_coverage_ratio: float = 0.95
+    min_observations_per_asset: int = 60
 
     def __post_init__(self) -> None:
         if self.max_gap_days <= 0:
@@ -254,6 +281,20 @@ class QualityThresholds:
             raise ValueError(f"outlier_sigma must be positive, got {self.outlier_sigma!r}")
         if self.cache_max_age <= timedelta(0):
             raise ValueError(f"cache_max_age must be positive, got {self.cache_max_age!r}")
+        if not 0.0 <= self.fail_coverage_ratio <= self.warn_coverage_ratio <= 1.0:
+            raise ValueError(
+                "fail_coverage_ratio/warn_coverage_ratio must satisfy "
+                "0 <= fail_coverage_ratio <= warn_coverage_ratio <= 1 -- note this "
+                "ordering is the OPPOSITE direction from warn_missing_pct/"
+                "fail_missing_pct above (there 'bad' is high; here 'bad' is low, "
+                "since coverage_ratio's good direction is 1.0), got "
+                f"fail={self.fail_coverage_ratio!r}, warn={self.warn_coverage_ratio!r}"
+            )
+        if self.min_observations_per_asset < 0:
+            raise ValueError(
+                "min_observations_per_asset must be >= 0, got "
+                f"{self.min_observations_per_asset!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -1139,3 +1180,268 @@ def build_history_coverage_report(
         )
 
     return HistoryCoverageReport(coverage=coverage)
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 2.8 -- Coverage-threshold decision logic
+# =============================================================================
+#
+# TECH_SPEC.md §4 STAGE 2 FAILURE CONDITION table (the exact two clauses
+# implemented below): "FAIL: ... any ticker whose coverage ratio falls
+# below `fail_coverage_ratio` * any ticker whose observation count falls
+# below `min_observations_per_asset` ... WARN: coverage ratio between
+# `warn_coverage_ratio` and `fail_coverage_ratio` ... a security whose
+# inception date falls inside the requested lookback window but which
+# still meets the coverage and observation thresholds ...". Governing
+# callout: "Inception is reported, not punished. A security whose
+# inception falls inside the requested lookback is not an automatic
+# FAIL. ... A young ETF with dense, clean history over a shorter window
+# may legitimately PASS or WARN; a security with sparse history fails on
+# coverage, not on age. Either way it is never silently dropped
+# (AC-11)." MVP_SPEC.md AC-11: "A security whose inception falls inside
+# the lookback is reported with its available history, and its
+# PASS/WARN/FAIL outcome follows the configured coverage and
+# minimum-observation thresholds -- never an automatic failure and never
+# a silent drop."
+#
+# --- Scope: consumes ticket 2.7's report, never `inception_within_lookback` -
+#
+# Both checks below take a `HistoryCoverageReport` (ticket 2.7) as input,
+# never a raw panel -- `coverage_ratio`/`observation_count` are already
+# computed there; this ticket only applies explicit thresholds to numbers
+# that already exist. Neither check below reads
+# `TickerCoverage.inception_within_lookback` at all -- that flag exists
+# purely so a human, or a future explanation stage, can see *why* a
+# ticker's coverage looks the way it does; it is never itself a decision
+# input here. This is the literal mechanism by which "inception is
+# reported, not punished" holds: there is no code path from
+# `inception_within_lookback` to either check's `status`.
+#
+# --- Design: two checks, not one combined check ------------------------------
+#
+# TECH_SPEC.md's FAILURE CONDITION table states the coverage-ratio band
+# and the minimum-observation floor as two textually distinct FAIL
+# bullets, with the ratio band additionally carrying its own WARN band.
+# `CheckResult` (ticket 2.5, unmodified here) carries exactly one
+# `threshold: float` per result. The ratio rule alone already needs two
+# threshold values (`fail_coverage_ratio`, `warn_coverage_ratio`);
+# folding the minimum-observation floor's own, differently-scaled
+# threshold (`min_observations_per_asset`, a raw count, not a ratio)
+# into the *same* `CheckResult` would need a third scalar with no field
+# to hold it, and would conflate two numerically incomparable
+# quantities under one `threshold`. Two checks, each owning its own
+# single, well-defined threshold, is the design that fits
+# `CheckResult`'s existing, unmodified shape without stretching it --
+# mirroring ticket 2.5's own one-condition-per-check granularity (its
+# six checks each own exactly one threshold quantity).
+#
+# The ratio rule's own two-band shape (`fail_coverage_ratio`,
+# `warn_coverage_ratio`) is still represented as a *single* `CheckResult`
+# (`check_coverage_ratio_meets_threshold`), not split further, because it
+# is genuinely one rule about one measured quantity
+# (`coverage_ratio`) with three possible outcomes -- unlike the
+# observation-count floor, which is a wholly separate quantity.
+# `CheckResult.threshold` is set to `fail_coverage_ratio` (the more
+# severe, FAIL-defining boundary); `warn_coverage_ratio` is not itself
+# representable in that single scalar field and is documented here
+# instead -- precedented by ticket 2.5's own
+# `check_missing_observations_within_tolerance`, whose `CheckResult` also
+# carries only one of `QualityThresholds`' two related fields
+# (`warn_missing_pct`, not `fail_missing_pct`). A caller holding the same
+# `QualityThresholds` object already has `warn_coverage_ratio` directly
+# available; nothing is lost, only not duplicated onto the result.
+#
+# --- Design: NOT folded into `run_registered_checks` -------------------------
+#
+# `run_registered_checks`'s signature (`panel`, `provenance`,
+# `thresholds`) has no way to receive a `HistoryCoverageReport` -- that
+# report is itself built from `panel`/`as_of`/`lookback` by
+# `build_history_coverage_report` (ticket 2.7), a separate call a caller
+# must already have made before either check below can run at all.
+# Extending `run_registered_checks` to also accept a
+# `HistoryCoverageReport` would change an existing, already-reviewed
+# function's contract (four review cycles' worth of scrutiny on this
+# exact module, per `IMPLEMENTATION_STATE.md`) for a capability a
+# not-yet-built STAGE 2 pipeline-assembly ticket will need to wire up
+# regardless -- it must call `build_history_coverage_report` itself
+# before it can call anything downstream of it, so there is no call site
+# today that could pass a real `HistoryCoverageReport` into
+# `run_registered_checks` even if its signature grew one.
+# `run_registered_checks`, `REGISTERED_CHECK_IDS` (whose own tests assert
+# `len(...) == 6` and an exact iteration order), `CheckStatus`,
+# `CheckResult`, and `DataQualityReport` are therefore all left
+# completely unmodified by this ticket. The narrower, more conservative
+# option is chosen instead:
+# `check_coverage_ratio_meets_threshold`/`check_minimum_observations_per_asset`
+# are standalone, separately callable functions, plus
+# `run_coverage_threshold_checks` -- a small, NEW bundler mirroring
+# `run_registered_checks`'s own "bundle every registered result into one
+# `DataQualityReport`" shape, scoped to exactly these two checks under
+# its own new `COVERAGE_THRESHOLD_CHECK_IDS` tuple (deliberately separate
+# from, and never merged into, `REGISTERED_CHECK_IDS`). A future
+# pipeline-wiring ticket calls both `run_registered_checks` and
+# `run_coverage_threshold_checks` alongside each other and combines their
+# `DataQualityReport`s (e.g. by concatenating `.results`).
+#
+# --- Design: per-ticker "worse of the two" combination -----------------------
+#
+# This ticket's own brief: "A ticker's overall status ... is the worse of
+# the two (FAIL if either rule fails it; else WARN if the coverage-ratio
+# rule warns it; else PASS)." This combination is a property of *reading
+# both `CheckResult`s together for one ticker*, not a third, merged
+# `CheckResult` -- exactly how `DataQualityReport.worst_status` already
+# combines multiple `CheckResult`s' severities via `max(...)` over
+# `CheckStatus` (an `IntEnum`, `PASS < WARN < FAIL` by construction, per
+# this module's own ticket-2.5 design note). For one ticker `t` and the
+# two `CheckResult`s `ratio_result`/`obs_result` produced by
+# `run_coverage_threshold_checks`:
+#
+#   ratio_status(t) = FAIL   if t in ratio_result.affected_tickers and
+#                              ratio_result.measured_value[t] < thresholds.fail_coverage_ratio
+#                     WARN   elif t in ratio_result.affected_tickers
+#                     PASS   otherwise
+#   obs_status(t)   = FAIL   if t in obs_result.affected_tickers else PASS
+#   overall(t)      = max(ratio_status(t), obs_status(t))   # CheckStatus ordering
+#
+# `tests/test_coverage_threshold_checks.py` proves this combination
+# directly for a matrix of PASS/WARN/FAIL cases -- see that file's own
+# module docstring.
+
+CHECK_COVERAGE_RATIO_MEETS_THRESHOLD = "coverage_ratio_meets_threshold"
+CHECK_MIN_OBSERVATIONS_PER_ASSET = "min_observations_per_asset"
+
+COVERAGE_THRESHOLD_CHECK_IDS: tuple[str, ...] = (
+    CHECK_COVERAGE_RATIO_MEETS_THRESHOLD,
+    CHECK_MIN_OBSERVATIONS_PER_ASSET,
+)
+
+
+def check_coverage_ratio_meets_threshold(
+    report: HistoryCoverageReport, thresholds: QualityThresholds
+) -> CheckResult:
+    """FAIL/WARN/PASS a ticker by its `TickerCoverage.coverage_ratio` alone -- never by age.
+
+    TECH_SPEC.md §4 STAGE 2 FAILURE CONDITION: "any ticker whose coverage
+    ratio falls below `fail_coverage_ratio`" (FAIL); "coverage ratio
+    between `warn_coverage_ratio` and `fail_coverage_ratio`" (WARN).
+    Exact boundary semantics, per ticket 2.8's own brief:
+
+      coverage_ratio <  fail_coverage_ratio                       -> FAIL
+      fail_coverage_ratio <= coverage_ratio < warn_coverage_ratio  -> WARN
+      coverage_ratio >= warn_coverage_ratio                        -> PASS
+
+    i.e. a ratio exactly equal to `fail_coverage_ratio` is WARN, not
+    FAIL; a ratio exactly equal to `warn_coverage_ratio` is PASS, not
+    WARN. This function never reads `TickerCoverage.
+    inception_within_lookback` -- see this section's own design notes for
+    why that flag must never itself be a decision input (AC-11).
+
+    `measured_value[ticker]` is that ticker's own `coverage_ratio`, for
+    every ticker in `report` (never omitted, per AC-11's "never a silent
+    drop"). `threshold` is `thresholds.fail_coverage_ratio` -- the single
+    scalar `CheckResult.threshold` can only hold one of this rule's two
+    threshold values; `thresholds.warn_coverage_ratio` is not itself
+    represented on the returned `CheckResult` (see this section's design
+    notes for the precedent and reasoning). `affected_tickers` names
+    every ticker whose ratio is below `warn_coverage_ratio` -- i.e. every
+    ticker that is not a clean PASS under this rule, WARN- and
+    FAIL-banded tickers alike; for any named ticker, comparing its own
+    `measured_value` entry against `threshold` recovers which of the two
+    bands it fell into. `status` is the worst single band reached by any
+    ticker (`FAIL` if any ticker is below `fail_coverage_ratio`, else
+    `WARN` if any ticker is below `warn_coverage_ratio`, else `PASS`).
+    """
+    measured: dict[str, float] = {}
+    affected: list[str] = []
+    worst = CheckStatus.PASS
+    for ticker in report.tickers:
+        ratio = report.for_ticker(ticker).coverage_ratio
+        measured[ticker] = ratio
+        if ratio < thresholds.fail_coverage_ratio:
+            affected.append(ticker)
+            worst = CheckStatus.FAIL
+        elif ratio < thresholds.warn_coverage_ratio:
+            affected.append(ticker)
+            if worst is not CheckStatus.FAIL:
+                worst = CheckStatus.WARN
+
+    return CheckResult(
+        check_id=CHECK_COVERAGE_RATIO_MEETS_THRESHOLD,
+        status=worst,
+        measured_value=measured,
+        threshold=thresholds.fail_coverage_ratio,
+        affected_tickers=tuple(sorted(affected)),
+    )
+
+
+def check_minimum_observations_per_asset(
+    report: HistoryCoverageReport, thresholds: QualityThresholds
+) -> CheckResult:
+    """FAIL a ticker whose raw `observation_count` is below `min_observations_per_asset`.
+
+    TECH_SPEC.md §4 STAGE 2 FAILURE CONDITION: "any ticker whose
+    observation count falls below `min_observations_per_asset`" -- a
+    second, standalone FAIL condition, wholly independent of
+    `check_coverage_ratio_meets_threshold`'s ratio band above: a ticker
+    can have a fine `coverage_ratio` (a short lookback window fully,
+    densely observed) and still fail this floor, because too few raw
+    data points exist to be statistically meaningful regardless of how
+    complete that short window's own coverage looks. This function never
+    reads `TickerCoverage.inception_within_lookback` -- see this
+    section's own design notes (AC-11).
+
+    Boundary: `observation_count < min_observations_per_asset` -> FAIL;
+    `observation_count == min_observations_per_asset` -> PASS (strict
+    `<`, matching every other FAIL-only check in this module's ticket-2.5
+    section, e.g. `check_no_excessive_consecutive_gap_run`'s own strict
+    `>` on the opposite side).
+
+    `measured_value[ticker]` is that ticker's own `observation_count`
+    (as a `float`, matching `CheckResult.measured_value`'s established
+    `Mapping[str, float]` shape), for every ticker in `report`. `threshold`
+    is `float(thresholds.min_observations_per_asset)`. `affected_tickers`
+    names every ticker below it.
+    """
+    measured: dict[str, float] = {}
+    affected: list[str] = []
+    for ticker in report.tickers:
+        observation_count = report.for_ticker(ticker).observation_count
+        measured[ticker] = float(observation_count)
+        if observation_count < thresholds.min_observations_per_asset:
+            affected.append(ticker)
+
+    status = CheckStatus.FAIL if affected else CheckStatus.PASS
+    return CheckResult(
+        check_id=CHECK_MIN_OBSERVATIONS_PER_ASSET,
+        status=status,
+        measured_value=measured,
+        threshold=float(thresholds.min_observations_per_asset),
+        affected_tickers=tuple(sorted(affected)),
+    )
+
+
+def run_coverage_threshold_checks(
+    report: HistoryCoverageReport,
+    thresholds: QualityThresholds | None = None,
+) -> DataQualityReport:
+    """Run both ticket 2.8 checks against `report` and bundle the results.
+
+    Mirrors `run_registered_checks`'s own "bundle every registered result
+    into one `DataQualityReport`" shape (ticket 2.5), scoped to exactly
+    `COVERAGE_THRESHOLD_CHECK_IDS`'s two checks -- deliberately a separate
+    function/registry from `run_registered_checks`/`REGISTERED_CHECK_IDS`;
+    see this section's design notes for why. Returns a `DataQualityReport`
+    of exactly `len(COVERAGE_THRESHOLD_CHECK_IDS)` (two) `CheckResult`s, in
+    that order, always -- a passing check's result is still present, with
+    `status=PASS`, exactly like `run_registered_checks`'s own convention.
+
+    `thresholds` defaults to `QualityThresholds()`'s documented defaults
+    if not supplied.
+    """
+    resolved_thresholds = thresholds if thresholds is not None else QualityThresholds()
+
+    results = (
+        check_coverage_ratio_meets_threshold(report, resolved_thresholds),
+        check_minimum_observations_per_asset(report, resolved_thresholds),
+    )
+    return DataQualityReport(results=results)
