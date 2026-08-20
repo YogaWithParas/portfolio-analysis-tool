@@ -752,6 +752,154 @@ def evaluate_mandate(spec: MandateSpec, weights: Weights) -> ComplianceReport:
     )
 
 
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.5 -- merged per-ticker optimizer bounds
+# =============================================================================
+#
+# TECH_SPEC.md §4 STAGE 6 OPTIMIZE PROCESS: "Translate rules into SLSQP
+# bounds and constraints; solve the selected objective." Ticket 3.1's own
+# `MandateRule.bound_contribution` produces exactly one rule's own isolated
+# `(lower, upper)` contribution per ticker -- its own docstring is explicit
+# that merging *multiple* rules' contributions into one final bound per
+# ticker is "ticket 3.5's job, not this one's". This section is that job.
+#
+# Everything above this point (RuleType, RuleStatus, RuleTickerNotFound,
+# RuleEvaluation, MandateRule, MandateSpec, MalformedMandateConfigError,
+# mandate_spec_from_mapping, ComplianceReport, evaluate_mandate) is
+# unmodified by this section.
+#
+# --- Scope: what this ticket is, and is not -------------------------------
+#
+# `merged_position_bounds` below is a narrow, mechanical, per-ticker merge:
+# for each ticker independently, take the tightest (max) lower contribution
+# and the tightest (min) upper contribution across every rule in a
+# MandateSpec, defaulting to the implicit long-only box (0.0, 1.0) on
+# whichever side no rule constrains. If that per-ticker merge alone
+# discovers an inverted result (merged lower > merged upper for one
+# ticker), it raises InvertedPositionBoundError immediately, naming that
+# ticker and its conflicting values -- a narrow safety net that never
+# silently hands scipy a broken bound.
+#
+# This is deliberately NOT ticket 3.7a's own, later, richer deliverable:
+# BUILD_BACKLOG.md's ticket 3.7a row is "Deterministic contradiction
+# detection over the supported grammar: inverted bounds * Sigma(lower
+# bounds) > 1 * Sigma(upper bounds) < 1 ... Names the contradicting rules
+# ... Runs in CHECK_MANDATE, before any solve." Three differences from
+# this ticket's own narrower job, mirroring how ticket 3.2 similarly
+# deferred a richer cross-rule check to 3.7a while still handling its own
+# narrower structural-defect case directly (see this module's own
+# "Scope: what 'malformed rule parameters' means in *this* ticket" note
+# above):
+#
+#   1. 3.7a names the SPECIFIC contradicting rule ids (e.g. "MAX_TSLA and
+#      MIN_TSLA conflict"). This function's own InvertedPositionBoundError
+#      names only the offending ticker and the two merged numeric values it
+#      computed -- it does not know, and does not attempt to reconstruct,
+#      which individual rule(s) among possibly several contributed each
+#      side of the merged bound. Attributing blame to specific rule ids is
+#      explicitly 3.7a's own deliverable, not reproduced here.
+#   2. 3.7a's other two contradiction classes (Sigma(lower bounds) > 1,
+#      Sigma(upper bounds) < 1) are portfolio-wide, summed-across-all-
+#      tickers properties -- they cannot even be expressed by a per-ticker
+#      merge like this one, which reasons about one ticker in isolation at
+#      a time. This function does not attempt them.
+#   3. 3.7a's own placement is "runs in CHECK_MANDATE, before any solve" --
+#      a dedicated pre-solve scan. This function's own
+#      InvertedPositionBoundError is raised only incidentally, as a
+#      by-product of computing bounds for the solver at OPTIMIZE time, not
+#      as a substitute for 3.7a's dedicated pre-solve scan.
+#
+# --- Design: no separate constraint definition ----------------------------
+#
+# `merged_position_bounds` reads bounds exclusively via
+# `MandateRule.bound_contribution` (ticket 3.1, unmodified) -- it never
+# re-parses config/mandates.yaml, and never duplicates MandateRule's own
+# id/type/limit/applies_to fields into a second, parallel
+# bounds-configuration type. The MandateRule objects themselves remain the
+# single source of truth for both CHECK_MANDATE's compliance evaluation
+# (ticket 3.3) and this function's optimizer bounds -- TECH_SPEC.md §3.3's
+# "one definition ... cannot drift apart" property, proven one level up
+# from ticket 3.1's own single-rule proof.
+
+
+class InvertedPositionBoundError(ValueError):
+    """`merged_position_bounds` discovered `lower > upper` for one ticker after merging.
+
+    Raised immediately when this per-ticker merge produces a broken bound
+    for a ticker -- e.g. a MAX_POSITION rule with limit=0.10 and a
+    MIN_POSITION rule with limit=0.20 both applying to the same ticker,
+    merging to (0.20, 0.10). Names the offending ticker and both merged
+    values.
+
+    This is a narrow, mechanical safety net at the merge level only -- it
+    never hands scipy a broken bound pretending it is fine -- and is NOT a
+    substitute for BUILD_BACKLOG.md ticket 3.7a's own later, richer,
+    whole-mandate contradiction scan, which names the *specific
+    contradicting rules* and additionally covers the two sum-based
+    contradiction classes this per-ticker merge cannot even detect. See
+    this module's own "Scope: what this ticket is, and is not" note above
+    for the full boundary between the two.
+    """
+
+
+def merged_position_bounds(
+    spec: MandateSpec, universe: tuple[str, ...]
+) -> Mapping[str, tuple[float, float]]:
+    """Merge every rule in `spec.rules`'s own `bound_contribution` into one bound per ticker.
+
+    For every ticker in `universe` (every ticker is guaranteed an entry --
+    never silently dropped, mirroring this codebase's "never silently drop
+    a ticker" discipline throughout):
+
+      - merged lower = the MAXIMUM of every rule's non-`None` lower
+        contribution for that ticker (the tightest/highest floor any rule
+        demands), defaulting to `0.0` (the implicit long-only floor) if no
+        rule constrains the lower side for that ticker at all.
+      - merged upper = the MINIMUM of every rule's non-`None` upper
+        contribution for that ticker (the tightest/lowest ceiling any rule
+        demands), defaulting to `1.0` (the implicit fully-invested
+        ceiling) if no rule constrains the upper side for that ticker at
+        all.
+
+    Raises `InvertedPositionBoundError` immediately if the merged result
+    for any ticker has `lower > upper` -- see that exception's own
+    docstring, and this module's "Scope: what this ticket is, and is not"
+    note above, for exactly how narrow this safety net is relative to
+    ticket 3.7a's later, richer contradiction scan.
+
+    Reads bounds exclusively via `MandateRule.bound_contribution` (ticket
+    3.1, unmodified) -- see this module's "Design: no separate constraint
+    definition" note above. `spec.rules == ()` (no rules at all) is a
+    legitimate input: every ticker merges to the implicit `(0.0, 1.0)` box.
+    """
+    merged: dict[str, tuple[float, float]] = {}
+    for ticker in universe:
+        lower_contributions: list[float] = []
+        upper_contributions: list[float] = []
+        for rule in spec.rules:
+            rule_lower, rule_upper = rule.bound_contribution(universe)[ticker]
+            if rule_lower is not None:
+                lower_contributions.append(rule_lower)
+            if rule_upper is not None:
+                upper_contributions.append(rule_upper)
+
+        lower = max(lower_contributions) if lower_contributions else 0.0
+        upper = min(upper_contributions) if upper_contributions else 1.0
+
+        if lower > upper:
+            raise InvertedPositionBoundError(
+                f"merged_position_bounds({spec.mandate_id!r}): ticker {ticker!r} merges to "
+                f"an inverted bound (lower={lower!r} > upper={upper!r}) -- at least two "
+                "rules in this MandateSpec jointly contradict each other for this ticker. "
+                "See InvertedPositionBoundError's own docstring: this is a narrow merge-level "
+                "safety net, not ticket 3.7a's richer, rule-naming contradiction scan."
+            )
+
+        merged[ticker] = (lower, upper)
+
+    return merged
+
+
 def mandate_rule_digest(spec: MandateSpec) -> str:
     """A stable SHA-256 hex digest of `spec`'s rules -- TECH_SPEC.md §6.1's `mandate_rule_digest`.
 

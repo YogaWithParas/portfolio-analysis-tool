@@ -47,6 +47,7 @@ from portfolio_decision_engine.domain.analytics import (
     portfolio_volatility,
     sharpe_ratio,
 )
+from portfolio_decision_engine.domain.mandate import MandateRule, MandateSpec, RuleType
 from portfolio_decision_engine.domain.optimizer import (
     Objective,
     OptimizerNonConvergenceError,
@@ -527,3 +528,159 @@ def test_optimize_portfolio_raises_universe_mismatch_when_universe_disagrees_wit
             risk_free_rate=0.0,
             universe=("A", "C"),
         )
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.5 -- an optional `mandate` parameter
+# =============================================================================
+#
+# Acceptance criterion (verbatim): "Bounds derive from MandateSpec; no
+# separate constraint definition exists."
+
+
+def test_optimize_portfolio_with_mandate_none_matches_ticket_3_4s_original_behavior_exactly() -> (
+    None
+):
+    """Backward-compatibility proof: `mandate=None` reproduces ticket 3.4's own already-tested
+    closed-form minimum-variance scenario byte-for-byte, both when `mandate` is omitted
+    entirely and when it is passed explicitly as `None`.
+    """
+    tickers = ("A", "B")
+    frame = pd.DataFrame({"A": [0.04, 0.01], "B": [0.01, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+
+    result_omitted = optimize_portfolio(
+        mu=mu,
+        sigma=sigma,
+        objective=Objective.MIN_VOLATILITY,
+        risk_free_rate=0.0,
+        universe=tickers,
+    )
+    result_explicit_none = optimize_portfolio(
+        mu=mu,
+        sigma=sigma,
+        objective=Objective.MIN_VOLATILITY,
+        risk_free_rate=0.0,
+        universe=tickers,
+        mandate=None,
+    )
+
+    for ticker in tickers:
+        assert result_omitted.weights[ticker] == result_explicit_none.weights[ticker]
+    assert result_omitted.diagnostics == result_explicit_none.diagnostics
+    # And matches ticket 3.4's own hand-derived closed-form answer [0.25, 0.75]
+    # (test_min_volatility_matches_closed_form_minimum_variance_portfolio above).
+    assert result_omitted.weights["A"] == pytest.approx(0.25, abs=1e-4)
+    assert result_omitted.weights["B"] == pytest.approx(0.75, abs=1e-4)
+
+
+def test_optimize_portfolio_with_a_real_mandate_forces_bounds_a_looser_unconstrained_optimum_would_violate() -> (  # noqa: E501
+    None
+):
+    """End-to-end: `load_mandate("balanced-mandate-v1")` (3.1->3.2) genuinely constrains a solve.
+
+    Sigma is diagonal (uncorrelated assets) with variances 0.01, 0.02, 0.03, 0.04 for
+    tickers A, B, C, D respectively. For a diagonal Sigma, the closed-form UNCONSTRAINED
+    global-minimum-variance weight is w_i ~ 1/sigma_i^2 (hand-derived below via exact
+    fractions.Fraction arithmetic, independent of SLSQP):
+
+        1/0.01 = 100, 1/0.02 = 50, 1/0.03 = 100/3, 1/0.04 = 25
+        sum = 100 + 50 + 100/3 + 25 = 625/3
+        w_A = 100 / (625/3) = 300/625 = 12/25 = 0.48
+
+    0.48 exceeds balanced-mandate-v1's own MAX_POSITION=0.25 wildcard ceiling -- the
+    unconstrained optimum genuinely violates the mandate for ticker A.
+
+    balanced-mandate-v1's own wildcard bounds (0.00, 0.25) apply uniformly to all four
+    tickers here; the sum of the four upper bounds is exactly 4 * 0.25 == 1.0, so the
+    ONLY point in R^4 simultaneously satisfying every ticker's [0.00, 0.25] box AND
+    sum(w) == 1 is w = (0.25, 0.25, 0.25, 0.25) -- forced uniquely by the mandate's own
+    bounds, regardless of the objective. This proves the wiring genuinely changes the
+    solve outcome (from concentration into A) rather than merely not crashing.
+    """
+    from portfolio_decision_engine.adapters.mandates import load_mandate
+
+    a, b, c, d = Fraction(1, 100), Fraction(1, 50), Fraction(3, 100), Fraction(1, 25)
+    inv_variances = [1 / a, 1 / b, 1 / c, 1 / d]
+    assert inv_variances == [Fraction(100), Fraction(50), Fraction(100, 3), Fraction(25)]
+    total = sum(inv_variances)
+    assert total == Fraction(625, 3)
+    unconstrained_w_a = inv_variances[0] / total
+    assert unconstrained_w_a == Fraction(12, 25)  # == 0.48
+    assert float(unconstrained_w_a) > 0.25  # genuinely violates the mandate's own cap
+
+    tickers = ("A", "B", "C", "D")
+    frame = pd.DataFrame(
+        {
+            "A": [float(a), 0.0, 0.0, 0.0],
+            "B": [0.0, float(b), 0.0, 0.0],
+            "C": [0.0, 0.0, float(c), 0.0],
+            "D": [0.0, 0.0, 0.0, float(d)],
+        },
+        index=list(tickers),
+    )
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.10, "B": 0.08, "C": 0.06, "D": 0.04})  # unused by MIN_VOLATILITY
+
+    mandate = load_mandate("balanced-mandate-v1")
+
+    result = optimize_portfolio(
+        mu=mu,
+        sigma=sigma,
+        objective=Objective.MIN_VOLATILITY,
+        risk_free_rate=0.0,
+        universe=tickers,
+        mandate=mandate,
+    )
+
+    assert result.diagnostics.converged is True
+    for ticker in tickers:
+        assert result.weights[ticker] == pytest.approx(0.25, abs=1e-4)
+        assert 0.0 - 1e-9 <= result.weights[ticker] <= 0.25 + 1e-9
+
+
+def test_optimize_portfolio_bounds_are_built_from_merged_position_bounds_not_a_separate_definition() -> (  # noqa: E501
+    None
+):
+    """`bounds=` passed to `scipy.optimize.minimize` is exactly `merged_position_bounds`'s own
+    output (in `tickers` order) -- proven by monkeypatching `optimizer.minimize` to capture
+    its `bounds` kwarg and comparing it against `merged_position_bounds` called independently
+    on the same mandate/universe.
+    """
+    from portfolio_decision_engine.domain.mandate import merged_position_bounds
+
+    tickers = ("A", "B")
+    frame = pd.DataFrame({"A": [0.04, 0.0], "B": [0.0, 0.02]}, index=list(tickers))
+    sigma = _covariance_matrix_from_frame(frame)
+    mu = ExpectedReturns({"A": 0.08, "B": 0.05})
+    mandate = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(id="MAX_A", type=RuleType.POSITION_UPPER_BOUND, limit=0.40, applies_to="A"),
+            MandateRule(id="MIN_B", type=RuleType.POSITION_LOWER_BOUND, limit=0.10, applies_to="B"),
+        ),
+    )
+
+    captured_kwargs: dict[str, Any] = {}
+    real_minimize = optimizer.minimize
+
+    def _capturing_minimize(*args: Any, **kwargs: Any) -> Any:
+        captured_kwargs.update(kwargs)
+        return real_minimize(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(optimizer, "minimize", _capturing_minimize)
+        optimize_portfolio(
+            mu=mu,
+            sigma=sigma,
+            objective=Objective.MIN_VOLATILITY,
+            risk_free_rate=0.0,
+            universe=tickers,
+            mandate=mandate,
+        )
+
+    expected_bounds_by_ticker = merged_position_bounds(mandate, tickers)
+    expected_bounds = [expected_bounds_by_ticker[ticker] for ticker in tickers]
+
+    assert captured_kwargs["bounds"] == expected_bounds

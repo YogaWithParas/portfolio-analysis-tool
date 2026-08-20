@@ -23,6 +23,7 @@ import pytest
 from portfolio_decision_engine.domain.mandate import (
     WILDCARD_SCOPE,
     ComplianceReport,
+    InvertedPositionBoundError,
     MalformedMandateConfigError,
     MandateRule,
     MandateSpec,
@@ -33,6 +34,7 @@ from portfolio_decision_engine.domain.mandate import (
     evaluate_mandate,
     mandate_rule_digest,
     mandate_spec_from_mapping,
+    merged_position_bounds,
 )
 from portfolio_decision_engine.domain.portfolio import Weights
 
@@ -1062,3 +1064,180 @@ def test_compliance_report_is_compliant_true_and_breach_count_zero_when_no_evalu
 
     assert report.breach_count == 0
     assert report.is_compliant is True
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 3.5 -- merged_position_bounds
+# =============================================================================
+#
+# Acceptance criterion (verbatim): "Bounds derive from MandateSpec; no
+# separate constraint definition exists."
+
+
+def test_merged_bounds_for_wildcard_max_and_min_position_match_balanced_mandate_v1_hand_check() -> (
+    None
+):
+    """TECH_SPEC.md's own balanced-mandate-v1 example: wildcard MAX_POSITION=0.25,
+    wildcard MIN_POSITION=0.00. Hand check: every ticker in a 3-ticker universe merges
+    to exactly (0.00, 0.25), since each rule contributes the same bound to every ticker
+    and there is only one rule contributing to each side.
+    """
+    spec = _balanced_mandate_v1_spec()
+    universe = ("AAPL", "MSFT", "GOOG")
+
+    bounds = merged_position_bounds(spec, universe)
+
+    assert bounds == {
+        "AAPL": (0.00, 0.25),
+        "MSFT": (0.00, 0.25),
+        "GOOG": (0.00, 0.25),
+    }
+
+
+def test_merged_bounds_specific_ticker_rule_tightens_one_tickers_upper_bound_further() -> None:
+    """A wildcard MAX_POSITION=0.25 plus a specific-ticker MAX_POSITION=0.10 for AAPL.
+
+    Hand check: AAPL's two upper contributions are 0.25 (wildcard) and 0.10 (specific) --
+    the merged upper is min(0.25, 0.10) == 0.10, the tighter of the two. MSFT/GOOG only
+    ever receive the wildcard's own 0.25 contribution, so their merged upper stays 0.25.
+    No MIN_POSITION rule exists at all here, so every ticker's merged lower defaults to
+    the implicit long-only floor 0.0.
+    """
+    spec = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION", type=RuleType.POSITION_UPPER_BOUND, limit=0.25, applies_to="*"
+            ),
+            MandateRule(
+                id="MAX_AAPL_TIGHTER",
+                type=RuleType.POSITION_UPPER_BOUND,
+                limit=0.10,
+                applies_to="AAPL",
+            ),
+        ),
+    )
+    universe = ("AAPL", "MSFT", "GOOG")
+
+    bounds = merged_position_bounds(spec, universe)
+
+    assert bounds["AAPL"] == (0.0, 0.10)
+    assert bounds["MSFT"] == (0.0, 0.25)
+    assert bounds["GOOG"] == (0.0, 0.25)
+
+
+def test_merged_bounds_default_to_implicit_box_on_the_side_no_rule_constrains() -> None:
+    """A ticker with no rule constraining one side defaults to the implicit 0.0/1.0 on that side.
+
+    Only a specific-ticker MAX_POSITION=0.20 rule for AAPL exists here -- MSFT is named
+    by no rule at all (neither side), and AAPL itself has no rule constraining its lower
+    side. Hand check: AAPL merges to (0.0, 0.20) (upper constrained, lower defaults);
+    MSFT merges to (0.0, 1.0) (neither side constrained at all).
+    """
+    spec = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_AAPL", type=RuleType.POSITION_UPPER_BOUND, limit=0.20, applies_to="AAPL"
+            ),
+        ),
+    )
+    universe = ("AAPL", "MSFT")
+
+    bounds = merged_position_bounds(spec, universe)
+
+    assert bounds["AAPL"] == (0.0, 0.20)
+    assert bounds["MSFT"] == (0.0, 1.0)
+
+
+def test_merged_bounds_raises_inverted_position_bound_error_naming_the_offending_ticker() -> None:
+    """Two rules jointly produce lower > upper for one ticker -- the merge-level safety net.
+
+    MAX_TSLA (position_upper_bound, limit=0.10) and MIN_TSLA (position_lower_bound,
+    limit=0.20) both apply to TSLA: merged upper = 0.10, merged lower = 0.20, so
+    lower > upper -- an inverted bound. This is exactly ticket 3.7a's own AC-8
+    "inverted bounds" example, but this test exercises only this ticket's narrower,
+    merge-level safety net (see InvertedPositionBoundError's own docstring for the
+    scope boundary), not 3.7a's richer rule-naming diagnostic.
+    """
+    spec = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_TSLA", type=RuleType.POSITION_UPPER_BOUND, limit=0.10, applies_to="TSLA"
+            ),
+            MandateRule(
+                id="MIN_TSLA", type=RuleType.POSITION_LOWER_BOUND, limit=0.20, applies_to="TSLA"
+            ),
+        ),
+    )
+    universe = ("AAPL", "TSLA")
+
+    with pytest.raises(InvertedPositionBoundError, match="TSLA"):
+        merged_position_bounds(spec, universe)
+
+
+def test_merged_bounds_never_drops_a_ticker_from_the_result_even_with_multiple_rules() -> None:
+    """Every ticker in `universe` has an entry in the merged mapping -- never silently dropped.
+
+    Reuses the multi-rule (wildcard + specific-ticker) scenario above and confirms the
+    merged mapping's key set is exactly `universe`, not a subset of it.
+    """
+    spec = MandateSpec(
+        mandate_id="test-mandate",
+        rules=(
+            MandateRule(
+                id="MAX_POSITION", type=RuleType.POSITION_UPPER_BOUND, limit=0.25, applies_to="*"
+            ),
+            MandateRule(
+                id="MAX_AAPL_TIGHTER",
+                type=RuleType.POSITION_UPPER_BOUND,
+                limit=0.10,
+                applies_to="AAPL",
+            ),
+        ),
+    )
+    universe = ("AAPL", "MSFT", "GOOG")
+
+    bounds = merged_position_bounds(spec, universe)
+
+    assert set(bounds.keys()) == set(universe)
+
+
+def test_merged_bounds_with_no_rules_at_all_defaults_every_ticker_to_the_implicit_box() -> None:
+    """An empty MandateSpec.rules merges every ticker to the implicit (0.0, 1.0) box."""
+    spec = MandateSpec(mandate_id="test-mandate", rules=())
+    universe = ("AAPL", "MSFT")
+
+    bounds = merged_position_bounds(spec, universe)
+
+    assert bounds == {"AAPL": (0.0, 1.0), "MSFT": (0.0, 1.0)}
+
+
+def test_merged_bounds_derives_exclusively_from_bound_contribution_no_second_representation() -> (
+    None
+):
+    """`merged_position_bounds` reads only `MandateRule.bound_contribution` -- proven by
+    constructing a MandateSpec directly (never touching config/mandates.yaml or any
+    parallel bounds-configuration type) and confirming the merged result agrees exactly
+    with manually calling `bound_contribution` on each rule and merging by hand.
+    """
+    rule_max = MandateRule(
+        id="MAX_POSITION", type=RuleType.POSITION_UPPER_BOUND, limit=0.30, applies_to="*"
+    )
+    rule_min = MandateRule(
+        id="MIN_POSITION", type=RuleType.POSITION_LOWER_BOUND, limit=0.05, applies_to="*"
+    )
+    spec = MandateSpec(mandate_id="test-mandate", rules=(rule_max, rule_min))
+    universe = ("AAPL", "MSFT")
+
+    hand_merged = {
+        ticker: (
+            rule_min.bound_contribution(universe)[ticker][0],
+            rule_max.bound_contribution(universe)[ticker][1],
+        )
+        for ticker in universe
+    }
+
+    assert merged_position_bounds(spec, universe) == hand_merged
+    assert hand_merged == {"AAPL": (0.05, 0.30), "MSFT": (0.05, 0.30)}

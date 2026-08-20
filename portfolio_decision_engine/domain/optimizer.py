@@ -11,11 +11,6 @@ and long-only (`w >= 0`).
 
 This module deliberately does NOT build:
 
-  - Translating a `MandateSpec`'s own rules
-    (`domain/mandate.py`'s `MandateRule.bound_contribution`, ticket 3.1)
-    into tighter per-ticker bounds — ticket 3.5's job. `optimize_portfolio`
-    below takes no `MandateSpec` argument at all; every ticker's bound is
-    simply `(0.0, 1.0)`.
   - Post-solve constraint verification as its own dedicated, re-checked
     step — ticket 3.6's job. This module's own non-convergence /
     weight-sanity checks (see below) are a narrower, distinct concern:
@@ -145,6 +140,39 @@ inventing speculative fields or a second, competing type in ticket 3.6.
 minimised (volatility for `MIN_VOLATILITY`; the *negative* Sharpe ratio
 for `MAX_SHARPE`, per this module's docstring above) — not a
 re-derivation, so it cannot drift from what the solver actually optimised.
+
+=============================================================================
+BUILD_BACKLOG.md ticket 3.5 addendum — an optional `mandate` parameter
+=============================================================================
+
+Everything above this point describes ticket 3.4 exactly as originally
+built and reviewed, and remains unmodified: same objectives, same
+non-convergence handling, same renormalization, same `SolveDiagnostics`
+shape. Ticket 3.4's own docstring originally said `optimize_portfolio`
+"deliberately does **not** take a `MandateSpec`" — that is ticket 3.5's
+own job, and this addendum is exactly that: a single, additive, optional
+`mandate: MandateSpec | None = None` parameter on `optimize_portfolio`.
+
+--- Design: default-preserving extension -----------------------------------
+
+`mandate` defaults to `None`. When `None` (the default, and every ticket
+3.4 test's own call site, which passes no `mandate` argument at all),
+`optimize_portfolio`'s behavior is byte-for-byte identical to ticket 3.4's
+original implementation: `bounds = [(0.0, 1.0)] * n`, exactly as before.
+No other logic path in this function changes for that case — none of the
+objective functions, non-convergence handling, or renormalization logic
+is touched.
+
+When a real `MandateSpec` is supplied, `domain/mandate.py`'s
+`merged_position_bounds(mandate, tickers)` (ticket 3.5) computes one
+merged `(lower, upper)` bound per ticker from that mandate's own rules,
+and `bounds` is built from that merged mapping (in `tickers` order,
+matching `scipy.optimize.minimize`'s own positional `bounds=` contract)
+instead of the hardcoded `(0.0, 1.0)` box. This is the only behavioral
+difference the new parameter introduces. `merged_position_bounds` reads
+bounds exclusively from `MandateRule.bound_contribution` (ticket 3.1) —
+see `domain/mandate.py`'s own docstring for why no second, parallel bounds
+representation exists.
 """
 
 from __future__ import annotations
@@ -163,6 +191,7 @@ from portfolio_decision_engine.domain.analytics import (
     portfolio_volatility,
     sharpe_ratio,
 )
+from portfolio_decision_engine.domain.mandate import MandateSpec, merged_position_bounds
 from portfolio_decision_engine.domain.portfolio import UniverseMismatch, Weights
 
 # See this module's "Design: degenerate mid-solve candidates are penalised,
@@ -315,8 +344,9 @@ def optimize_portfolio(
     objective: Objective,
     risk_free_rate: float,
     universe: tuple[str, ...],
+    mandate: MandateSpec | None = None,
 ) -> OptimizationResult:
-    """Solve for long-only, fully-invested weights maximizing Sharpe or minimizing volatility.
+    """Solve for fully-invested weights maximizing Sharpe or minimizing volatility.
 
     `universe` must match `mu.tickers` and `sigma.tickers` exactly (both
     of which are already sorted, per `ExpectedReturns`/`CovarianceMatrix`'s
@@ -330,20 +360,29 @@ def optimize_portfolio(
     row) — this ticket's narrower scope has no turnover penalty (MVP B)
     to compute a starting-point/anchor from, so it is omitted here.
 
-    Deliberately does **not** take a `MandateSpec` — every ticker's bound
-    is `(0.0, 1.0)` (long-only); mandate-derived tighter bounds are ticket
-    3.5's job. See this module's docstring for the full scope boundary.
+    `mandate`: optional, defaults to `None` — see this module's docstring,
+    "BUILD_BACKLOG.md ticket 3.5 addendum", for the full design note. When
+    `None`, every ticker's bound is the implicit long-only box `(0.0,
+    1.0)`, exactly as ticket 3.4 originally built this function. When a
+    `MandateSpec` is supplied, `domain/mandate.py`'s
+    `merged_position_bounds` (ticket 3.5) computes the real per-ticker
+    bound from that mandate's own rules instead.
 
     Constraints: one equality constraint `sum(w) == 1` (the dict-based
-    `{'type': 'eq', 'fun': ...}` SLSQP form), and `bounds=[(0.0, 1.0)] * n`
-    for long-only. Starting point: equal weighting (`1/n`) — see this
-    module's docstring, "Design: deterministic starting point".
+    `{'type': 'eq', 'fun': ...}` SLSQP form), and a per-ticker `bounds=`
+    list — `(0.0, 1.0)` for every ticker when `mandate is None`, or the
+    mandate's own merged bounds otherwise. Starting point: equal weighting
+    (`1/n`) — see this module's docstring, "Design: deterministic starting
+    point".
 
     Raises `OptimizerNonConvergenceError` if SLSQP does not converge, or
     reports success but returns a non-finite weight or a weight vector
     whose sum deviates from 1.0 by more than
     `_MAX_TOLERATED_WEIGHT_SUM_CORRECTION` — see this module's docstring,
-    "Design: never silently accept a non-converged solution".
+    "Design: never silently accept a non-converged solution". Raises
+    `domain/mandate.py`'s `InvertedPositionBoundError` if `mandate` is
+    supplied and its rules merge to an inverted per-ticker bound — see
+    `merged_position_bounds`'s own docstring.
 
     Otherwise returns an `OptimizationResult` whose `.weights` have been
     uniformly, boundedly renormalized to sum to exactly 1.0 — see this
@@ -369,7 +408,11 @@ def optimize_portfolio(
     # Deterministic starting point, derived from the input (n), never
     # randomised — TECH_SPEC.md §6.4.
     x0 = np.full(n, 1.0 / n, dtype=float)
-    bounds = [(0.0, 1.0)] * n
+    if mandate is None:
+        bounds = [(0.0, 1.0)] * n
+    else:
+        merged_bounds = merged_position_bounds(mandate, tickers)
+        bounds = [merged_bounds[ticker] for ticker in tickers]
     constraints = ({"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)},)
 
     if objective is Objective.MIN_VOLATILITY:
