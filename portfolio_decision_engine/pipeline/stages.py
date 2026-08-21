@@ -221,6 +221,7 @@ from portfolio_decision_engine.pipeline.context import (
     StageResult,
     StageStatus,
 )
+from portfolio_decision_engine.pipeline.logging import get_stage_logger, log_stage_result
 from portfolio_decision_engine.pipeline.runner import PipelineStage, RunOutcome, run_pipeline
 
 # The maximum |weight - bound| a solved weight may sit from a mandate
@@ -1047,10 +1048,21 @@ def _stage_explain(context: RunContext, artifacts: RunArtifacts) -> StageResult:
 
 @dataclass(frozen=True)
 class StageAssembly:
-    """`build_stage_sequence`'s own return value: the eight stages plus their shared artifacts."""
+    """`build_stage_sequence`'s own return value: the eight stages plus their shared artifacts.
+
+    `execution_id` is the value every per-stage log record emitted while
+    running `stages` will carry (see `_record`, below) — either the
+    caller's own `execution_id=` argument to `build_stage_sequence`, or,
+    when omitted, one freshly generated here. Exposed so a caller (e.g.
+    `run_full_pipeline`) can thread the identical value into its own
+    return value / a later `build_run_record` call, rather than a second,
+    independently-generated id that would not match the one actually
+    logged.
+    """
 
     stages: tuple[PipelineStage, ...]
     artifacts: RunArtifacts
+    execution_id: str
 
 
 def build_stage_sequence(
@@ -1063,14 +1075,42 @@ def build_stage_sequence(
     analyze_thresholds: AnalyzeThresholds | None = None,
     optimize_thresholds: OptimizeThresholds | None = None,
     portfolio_input: PortfolioInput | None = None,
+    execution_id: str | None = None,
 ) -> StageAssembly:
     """Build a fresh eight-stage sequence wired to the given injected dependencies.
 
     A NEW `RunArtifacts()` is created on every call — see this module's
     docstring, "DESIGN DECISION 1": two calls (e.g. two separate runs)
     never share mutable state.
+
+    `execution_id`, when omitted (`None`), is generated fresh here via
+    `pipeline.identity.execution_id()` — a plain, additive keyword-only
+    parameter with a sensible default, so every existing caller that
+    does not pass it keeps working unchanged. See BUILD_BACKLOG.md
+    ticket 4.7 / TECH_SPEC.md §9: every per-stage log record this
+    sequence's own closures emit (see `_record`, below) carries this
+    same `execution_id`, plus `analysis_fingerprint(context)` (computed
+    fresh per stage call, since `RunContext` is not available until a
+    stage is actually invoked — see this module's own "DESIGN DECISION
+    2") and the stage's own name.
     """
+    # Deferred import -- `pipeline.identity` imports `RunArtifacts` FROM
+    # this module at ITS OWN module level (see `pipeline/context.py`'s
+    # own top-of-file comment for the identical, already-documented
+    # `context.py` <-> `identity.py`/`stages.py` import cycle). A
+    # module-level `from portfolio_decision_engine.pipeline.identity
+    # import ...` here would therefore be a genuine circular import;
+    # resolved the same way `context.py`'s `build_run_record` already
+    # resolves it -- a local import, inside this function body.
+    from portfolio_decision_engine.pipeline.identity import (
+        analysis_fingerprint as compute_analysis_fingerprint,
+    )
+    from portfolio_decision_engine.pipeline.identity import (
+        execution_id as generate_execution_id,
+    )
+
     artifacts = RunArtifacts()
+    resolved_execution_id = execution_id if execution_id is not None else generate_execution_id()
     resolved_quality = quality_thresholds if quality_thresholds is not None else QualityThresholds()
     resolved_transform = (
         transform_thresholds if transform_thresholds is not None else TransformThresholds()
@@ -1084,6 +1124,9 @@ def build_stage_sequence(
         def _wrapped(context: RunContext) -> StageResult:
             result = body(context)
             artifacts.stage_results.append(result)
+            fingerprint = compute_analysis_fingerprint(context)
+            logger = get_stage_logger(resolved_execution_id, fingerprint, name)
+            log_stage_result(logger, result)
             return result
 
         return PipelineStage(name, _wrapped)
@@ -1111,7 +1154,7 @@ def build_stage_sequence(
         _record(StageName.COMPARE, lambda ctx: _stage_compare(ctx, artifacts, risk_free_rate)),
         _record(StageName.EXPLAIN, lambda ctx: _stage_explain(ctx, artifacts)),
     )
-    return StageAssembly(stages=stages, artifacts=artifacts)
+    return StageAssembly(stages=stages, artifacts=artifacts, execution_id=resolved_execution_id)
 
 
 @dataclass(frozen=True)
@@ -1121,11 +1164,21 @@ class FullRunResult:
     `context` is `None` only when ingestion itself failed (no
     `RunContext` could be built) — see this module's docstring, "DESIGN
     DECISION 2".
+
+    `execution_id` is always populated, even when `context` is `None` --
+    `pipeline.identity.execution_id()`'s own contract (TECH_SPEC.md §6.1)
+    is "[not] derived" from any semantic input, so it exists independent
+    of whether ingestion succeeded. It is the exact value every log
+    record this run emitted (see `build_stage_sequence`'s `_record`,
+    and the INGEST-failure branch immediately below) carries, so a
+    caller can correlate this `FullRunResult` with its own emitted logs
+    without generating (and thereby duplicating) a second id.
     """
 
     outcome: RunOutcome
     artifacts: RunArtifacts
     context: RunContext | None
+    execution_id: str
 
 
 def run_full_pipeline(
@@ -1145,6 +1198,7 @@ def run_full_pipeline(
     transform_thresholds: TransformThresholds | None = None,
     analyze_thresholds: AnalyzeThresholds | None = None,
     optimize_thresholds: OptimizeThresholds | None = None,
+    execution_id: str | None = None,
 ) -> FullRunResult:
     """The composition root: raw CSV text in, a full `RunOutcome` out. See this module's docstring.
 
@@ -1155,7 +1209,27 @@ def run_full_pipeline(
     stages (in `StageName`'s own, already pipeline-ordered, enum order)
     is returned instead, matching MVP_SPEC.md §6.3's own "INGEST FAIL ->
     all seven downstream stages NOT_RUN" sequence exactly.
+
+    `execution_id`, when omitted (`None`), is generated fresh here, once,
+    at the very top of this function -- covering BOTH the INGEST-failure
+    early-return branch and the full eight-stage path uniformly, per
+    TECH_SPEC.md §9/§6.1: "every record carrying `execution_id`,
+    `analysis_fingerprint` and `stage`" applies equally to a run that
+    fails at INGEST (its own log record's `analysis_fingerprint` is
+    `None` -- no `RunContext` was ever built to fingerprint; see this
+    module's "honest absence" precedent in `pipeline/context.py`'s
+    `RunIdentity` docstring for the identical, already-established
+    pattern) and to a run that completes all eight stages.
     """
+    # Deferred import -- see `build_stage_sequence`'s own docstring for
+    # why `pipeline.identity` cannot be imported at this module's top
+    # level. `get_stage_logger`/`log_stage_result` (used just below) are
+    # already imported at this module's own top level -- no circularity
+    # involves `pipeline.logging`.
+    from portfolio_decision_engine.pipeline.identity import execution_id as generate_execution_id
+
+    resolved_execution_id = execution_id if execution_id is not None else generate_execution_id()
+
     try:
         portfolio_input, mandate = ingest_portfolio_from_csv_text(
             csv_text, mandate_id, mandates_config_path
@@ -1170,13 +1244,25 @@ def run_full_pipeline(
         # ValueError for one malformed rule) is a ValueError subclass --
         # this codebase's established "malformed configuration" signal.
         ingest_failure = StageResult.fail(StageName.INGEST, f"ingestion failed: {exc}")
+        # No RunContext exists at all in this branch (see this module's
+        # own "DESIGN DECISION 2") -- there is nothing to compute
+        # analysis_fingerprint FROM, so the log record's own
+        # analysis_fingerprint is honestly None, never fabricated.
+        log_stage_result(
+            get_stage_logger(resolved_execution_id, None, StageName.INGEST), ingest_failure
+        )
         downstream = tuple(
             StageResult.not_run(name) for name in StageName if name is not StageName.INGEST
         )
         outcome = RunOutcome(
             results=(ingest_failure, *downstream), halted=True, halted_at=StageName.INGEST
         )
-        return FullRunResult(outcome=outcome, artifacts=RunArtifacts(), context=None)
+        return FullRunResult(
+            outcome=outcome,
+            artifacts=RunArtifacts(),
+            context=None,
+            execution_id=resolved_execution_id,
+        )
 
     context = RunContext(
         portfolio=portfolio_input.weights,
@@ -1196,6 +1282,12 @@ def run_full_pipeline(
         analyze_thresholds=analyze_thresholds,
         optimize_thresholds=optimize_thresholds,
         portfolio_input=portfolio_input,
+        execution_id=resolved_execution_id,
     )
     outcome = run_pipeline(context, assembly.stages)
-    return FullRunResult(outcome=outcome, artifacts=assembly.artifacts, context=context)
+    return FullRunResult(
+        outcome=outcome,
+        artifacts=assembly.artifacts,
+        context=context,
+        execution_id=resolved_execution_id,
+    )
