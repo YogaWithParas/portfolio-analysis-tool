@@ -14,16 +14,13 @@ TECH_SPEC.md §6.1's exact formula:
 
 Per TECH_SPEC.md §3.1's file-layout table, `identity.py` is home to three
 things: `analysis_fingerprint`, `execution_id`, `result_digest`. This
-ticket (4.4a) builds ONLY `analysis_fingerprint`.
+ticket (4.4a) builds ONLY `analysis_fingerprint`. (`execution_id` was
+subsequently added below by ticket 4.4b -- see that function's own
+docstring block further down this file for its design rationale.)
 
 Deliberately NOT built here, following `pipeline/context.py`'s own
 precedent for "deliberately not included yet, and why":
 
-  - `execution_id` (ticket 4.4b) -- TECH_SPEC.md §6.1 defines this as a
-    *non-deterministic* per-run identifier (the run's own unique handle,
-    distinct from the deterministic `analysis_fingerprint`). Building it
-    here would mean guessing at a shape (UUID? timestamp+random? something
-    else?) that is explicitly ticket 4.4b's decision, not this one's.
   - `result_digest` / `CanonicalAnalyticalResult` (ticket 4.4c) --
     TECH_SPEC.md §6.2 defines `result_digest` over the pipeline's
     *analytical result*, not over `RunContext`'s semantic inputs alone.
@@ -105,6 +102,8 @@ TECH_SPEC.md §6.1's own `[:12]` truncation.
 from __future__ import annotations
 
 import hashlib
+import os
+import time
 
 from portfolio_decision_engine.domain.mandate import mandate_rule_digest
 from portfolio_decision_engine.pipeline.context import RunContext
@@ -153,11 +152,117 @@ def analysis_fingerprint(context: RunContext) -> str:
 
 
 # =============================================================================
-# BUILD_BACKLOG.md tickets 4.4b / 4.4c -- NOT built here
+# `execution_id` -- TECH_SPEC.md §6.1 / §3.1. BUILD_BACKLOG.md ticket 4.4b.
 # =============================================================================
 #
-# `execution_id` (4.4b) and `result_digest` / `CanonicalAnalyticalResult`
-# (4.4c) belong in this module per TECH_SPEC.md §3.1's file-layout table,
-# but neither is defined yet -- see this module's own docstring ("Scope:
-# what this ticket is, and is not") for why guessing at either's shape
-# now would be scope creep rather than a conservative choice.
+# Acceptance criterion, verbatim: "Two executions of the same analysis have
+# different execution ids".
+#
+# TECH_SPEC.md §6.1's "Three identifiers" table: `execution_id` is a
+# "Monotonic unique id per execution (ULID)", explicitly "No[t]" [derived]
+# "by design" -- unlike `analysis_fingerprint` above, which is a
+# deterministic hash of `RunContext`'s semantic content, `execution_id` is
+# the run's own unique handle and carries no semantic input at all. That is
+# why it takes no arguments, unlike `analysis_fingerprint(context)` above.
+#
+# --- Design: ULID, implemented directly against the public spec -----------
+#
+# A ULID (https://github.com/ulid/spec) is a 128-bit value: a 48-bit
+# millisecond-precision Unix timestamp (most significant), followed by 80
+# bits of cryptographically random data, the whole thing encoded as a
+# 26-character string in Crockford's Base32 alphabet
+# (`0123456789ABCDEFGHJKMNPQRSTVWXYZ` -- no I, L, O, U, avoiding visual
+# ambiguity with 0/1). 48 bits of timestamp encode to exactly 10 Crockford
+# characters (10 * 5 = 50 bits, with 2 always-zero leading bits -- a
+# millisecond Unix timestamp does not exceed 48 bits until roughly the year
+# 10889, so this never overflows in practice); 80 bits of randomness encode
+# to exactly 16 characters (16 * 5 = 80 bits exactly). 10 + 16 = 26.
+#
+# No third-party ULID library is among `pyproject.toml`'s approved
+# dependencies (numpy, pandas, scipy, scikit-learn, yfinance, fastapi,
+# uvicorn, jinja2, pydantic, python-multipart, pyyaml, structlog), and the
+# encoding algorithm above is short and has no tricky edge cases once
+# stated -- a stdlib-only implementation (`time`, `os.urandom`, and a
+# ~15-line Base32-Crockford encoder) was judged reasonable and preferred
+# over adding a new dependency for it, per this ticket's own instructions.
+#
+# --- Design: sortability gives "monotonic", not strict ordering -----------
+#
+# Because the Crockford alphabet's characters are listed above in strictly
+# increasing Unicode code-point order (`'0'`..`'9'` are 0x30-0x39, `'A'`..
+# `'Z'` are 0x41-0x5A -- `'9' < 'A'`), and both the timestamp and randomness
+# parts are encoded at a *fixed* character width, plain string comparison
+# of two ULIDs agrees with numeric comparison of the 128-bit values they
+# encode. Two `execution_id()` calls in different milliseconds therefore
+# sort in generation order as plain strings ("Monotonic" per TECH_SPEC.md's
+# own table); two calls in the *same* millisecond are ordered by their
+# independent 80 bits of randomness, which is not generation order -- ULID
+# only promises millisecond-granularity sortability, not causal ordering
+# within a millisecond, and this implementation does not claim more than
+# that.
+#
+# --- Design: an injectable, module-private clock -- but no clock parameter
+#
+# `execution_id()` itself takes no arguments (TECH_SPEC.md's own table: not
+# derived from any semantic input). To keep the sortability test in
+# `tests/test_identity.py` fast and non-flaky without `time.sleep`, the
+# millisecond timestamp is read through the module-private `_now_ms()`
+# rather than inlining `time.time()` directly into `execution_id()` --
+# mirroring `adapters/cache.py`'s own precedent of an injectable clock for
+# exactly this reason, but as a patchable module-level seam rather than a
+# constructor parameter, since there is no object here to construct.
+
+_ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def _now_ms() -> int:
+    """Current Unix time in whole milliseconds. See "an injectable ... clock" above."""
+    return int(time.time() * 1000)
+
+
+def _encode_crockford_base32(value: int, num_chars: int) -> str:
+    """Encodes the non-negative integer `value` as `num_chars` Crockford Base32 characters.
+
+    Most-significant digit first (i.e. the result is zero-padded on the
+    left, matching a fixed-width big-endian encoding), so that fixed-width
+    output preserves numeric ordering under plain string comparison -- see
+    "sortability gives 'monotonic'" above.
+    """
+    digits = []
+    remaining = value
+    for _ in range(num_chars):
+        remaining, digit = divmod(remaining, 32)
+        digits.append(_ULID_ALPHABET[digit])
+    return "".join(reversed(digits))
+
+
+def execution_id() -> str:
+    """A fresh 26-character ULID -- TECH_SPEC.md §6.1's per-execution identifier.
+
+    Non-deterministic by design: 48 bits of current millisecond timestamp
+    (via `_now_ms()`) followed by 80 bits of `os.urandom` randomness,
+    encoded as 26 Crockford Base32 characters (10 timestamp characters +
+    16 randomness characters). Two calls return different values, whether
+    generated in the same millisecond (differ in their 80 random bits) or
+    in different milliseconds (differ, and sort, by timestamp) -- see this
+    module's own docstring block above for the full design rationale.
+    """
+    timestamp_part = _encode_crockford_base32(_now_ms(), num_chars=10)
+    randomness_part = _encode_crockford_base32(
+        int.from_bytes(os.urandom(10), byteorder="big"), num_chars=16
+    )
+    return timestamp_part + randomness_part
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 4.4c -- NOT built here
+# =============================================================================
+#
+# `result_digest` / `CanonicalAnalyticalResult` belong in this module per
+# TECH_SPEC.md §3.1's file-layout table, but neither is defined yet.
+# TECH_SPEC.md §6.2 defines `result_digest` over the pipeline's *analytical
+# result*, not over `RunContext`'s semantic inputs alone (unlike
+# `analysis_fingerprint` above) or over no input at all (unlike
+# `execution_id` above) -- it necessarily cannot exist until a run actually
+# produces a result to digest. This module does not build
+# `CanonicalAnalyticalResult` or guess at its shape.

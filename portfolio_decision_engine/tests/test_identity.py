@@ -19,10 +19,13 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+import pytest
+
 from portfolio_decision_engine.domain.mandate import MandateRule, MandateSpec, RuleType
 from portfolio_decision_engine.domain.portfolio import Weights
+from portfolio_decision_engine.pipeline import identity as identity_module
 from portfolio_decision_engine.pipeline.context import RunContext
-from portfolio_decision_engine.pipeline.identity import analysis_fingerprint
+from portfolio_decision_engine.pipeline.identity import analysis_fingerprint, execution_id
 
 
 def _rule() -> MandateRule:
@@ -199,3 +202,68 @@ def test_changing_seed_changes_the_fingerprint() -> None:
     changed = analysis_fingerprint(_context(seed=43))
 
     assert baseline != changed
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 4.4b -- `execution_id`
+# =============================================================================
+#
+# Acceptance criterion (verbatim): "Two executions of the same analysis have
+# different execution ids".
+
+_ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def test_two_calls_to_execution_id_return_different_values() -> None:
+    """The acceptance criterion's own literal claim."""
+    first = execution_id()
+    second = execution_id()
+
+    assert first != second
+
+
+def test_execution_id_is_a_26_character_crockford_base32_string() -> None:
+    identifier = execution_id()
+
+    assert len(identifier) == 26
+    assert all(c in _ULID_ALPHABET for c in identifier)
+
+
+def test_1000_execution_ids_generated_in_a_tight_loop_contain_no_duplicates() -> None:
+    """Practical collision-resistance sanity check, not a formal proof."""
+    identifiers = [execution_id() for _ in range(1000)]
+
+    assert len(set(identifiers)) == 1000
+
+
+def test_execution_ids_sort_lexicographically_by_generation_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ULIDs are lexicographically sortable by generation time (ULID spec).
+
+    The millisecond clock is patched via the module-private `_now_ms` seam
+    (see `pipeline/identity.py`'s own docstring, "an injectable, module-
+    private clock") rather than `time.sleep`, so this is fast and
+    deterministic rather than depending on real elapsed wall-clock time.
+    """
+    monkeypatch.setattr(identity_module, "_now_ms", lambda: 1_000_000)
+    earlier = execution_id()
+
+    monkeypatch.setattr(identity_module, "_now_ms", lambda: 2_000_000)
+    later = execution_id()
+
+    assert earlier < later
+
+
+def test_execution_ids_from_the_same_millisecond_still_differ(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same-millisecond calls are distinguished by their 80 bits of randomness."""
+    monkeypatch.setattr(identity_module, "_now_ms", lambda: 1_000_000)
+
+    first = execution_id()
+    second = execution_id()
+
+    assert first != second
+    assert first[:10] == second[:10]  # same timestamp part
+    assert first[10:] != second[10:]  # different randomness part
