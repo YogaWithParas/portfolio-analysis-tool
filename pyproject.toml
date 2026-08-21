@@ -86,8 +86,17 @@ skip_covered = false
 line-length = 100
 target-version = "py312"
 
+# "BLE" (flake8-blind-except, rule BLE001) added for BUILD_BACKLOG.md
+# ticket 4.8 / TECH_SPEC.md §9: "No bare `except Exception`." Flags any
+# bare `except:` or `except Exception:` project-wide, so this cannot
+# silently regress. Enforced project-wide (not just domain/pipeline)
+# because ruff's [tool.ruff.lint] select has no per-directory scoping in
+# this config; ticket 4.8's own AC ("domain or pipeline") is additionally
+# and independently enforced, with a proof of genuineness against
+# fabricated fixtures, by
+# `portfolio_decision_engine/tests/test_no_bare_except.py`.
 [tool.ruff.lint]
-select = ["E", "F", "W", "I"]
+select = ["E", "F", "W", "I", "BLE"]
 
 # BUILD_BACKLOG.md ticket 0.4: typecheck configured. Kept permissive
 # (no --strict) for the same reason as the ruff config above — the
