@@ -11,12 +11,12 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 ```
 ACTIVE_TICKET:              6.4
 STATUS:                     PENDING
-BASELINE_COMMIT:            (see LAST_COMMIT)
+BASELINE_COMMIT:            c5687a6
 REVIEW_CYCLE:               0
 LAST_DETERMINISTIC_RESULT:  PASS — `.venv/Scripts/python.exe -m pytest -q` (exit 0, 761 passed — 748 pre-existing + 13 new); `.venv/Scripts/python.exe -m ruff check portfolio_decision_engine` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy --no-incremental portfolio_decision_engine` ("Success: no issues found in 82 source files"). Run by the coordinator independently.
 LAST_REVIEW_RESULT:         PASS, no blocking findings. Fresh, blind `ticket-reviewer` independently confirmed: `run_full_pipeline` is called from exactly one call site in `api/app.py` (`_execute_run_full_pipeline`, structurally verified by regex — no duplicated stage logic); the fixture path genuinely reads each fixture's own `portfolio.csv`/`prices.csv` from disk and reuses each fixture's own already-reviewed `as_of`/`lookback` literals (cross-checked byte-for-byte against `tests/test_sample_balanced_fixture.py`/`test_sample_broken_data_fixture.py`/`test_sample_bad_input_fixture.py`); the upload path genuinely reaches `YFinanceProvider` (confirmed via the established `yf.Ticker` monkeypatch seam) with honestly-documented `as_of`/`lookback` defaults; `GET /runs/{execution_id}` is a genuine retrieval (byte-identical render to the original `POST`) with a genuine 404 for an unknown id; `test_api_boundary.py`'s ticket-6.1 tests were legitimately adapted (not weakened) to the route's genuinely-changed request/response shape — every prior claim still proven, now against the new reality; `domain`/`pipeline`/`adapters`/`api/schemas.py`/`pyproject.toml` confirmed unchanged (persistence lives only in `api/app.py`'s `_run_records` dict); every quoted/attributed citation to TECH_SPEC.md §7/§10 independently re-verified against the primary source — third consecutive clean-citation ticket (6.1/6.2/6.3). Non-blocking notes: the AC's phrase "PipelineRunner" names no actual class in this codebase (inherited spec-wording looseness, not a ticket defect — `run_full_pipeline` is correctly treated as that entry point); scratch-file count grew by one (`_tmp_probe_form_422.py`, empty, harmless).
 LAST_PASSED_TICKET:         6.3
-LAST_COMMIT:                (pending commit below)
+LAST_COMMIT:                c5687a6
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
