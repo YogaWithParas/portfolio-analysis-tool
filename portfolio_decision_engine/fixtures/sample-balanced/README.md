@@ -1,4 +1,4 @@
-# `sample-balanced` — frozen price panel
+# `sample-balanced` — frozen price panel + breaching current portfolio
 
 BUILD_BACKLOG.md ticket 2.2. `prices.csv` in this directory is
 **entirely synthetic, generated data** — it is **not** real historical
@@ -18,6 +18,36 @@ they exist solely as this project's frozen demo/test universe.
   the `PriceProvider` (`domain/market_data.py`) adapter used by the test
   suite and demo paths so nothing needs network access
   (TECH_SPEC.md §3.2).
+
+## `portfolio.csv` — the current portfolio (BUILD_BACKLOG.md ticket 5.1)
+
+MVP_SPEC.md §6.1 / BUILD_BACKLOG.md ticket 5.1: the `sample-balanced`
+demonstration route is "a valid nine-asset portfolio that **breaches
+its mandate**, so there is a genuine reason to rebalance." `portfolio.csv`
+is that current portfolio, committed as a real STAGE 1 INGEST input file
+(a `ticker,weight` table — the format `domain/ingest.py`/`adapters/ingest.py`
+parse), not merely an inline string constructed inside test code.
+
+- All 9 `SYN*` tickers present, each with a positive weight, sum
+  exactly `1.0` — valid by construction, so this portfolio passes
+  `INGEST` and `VALIDATE` cleanly.
+- `SYNA` is weighted `0.30`; the remaining 8 tickers are weighted
+  `0.0875` each (`0.30 + 8 × 0.0875 = 1.0`). Evaluated against
+  `balanced-mandate-v1` (`config/mandates.yaml`: `MAX_POSITION`, a 25%
+  per-position ceiling applying to every ticker), `SYNA` at 30%
+  genuinely breaches `MAX_POSITION` — this is the "genuine reason to
+  rebalance" the happy path narrates, not a fabricated failure.
+- Same weight vector already used as the flagship `run_full_pipeline`
+  fixture scenario since BUILD_BACKLOG.md ticket 4.3
+  (`tests/test_stages.py`'s
+  `test_run_full_pipeline_end_to_end_happy_path_against_the_real_fixture_panel`);
+  committing it here as a real file gives that same scenario a
+  permanent, named, on-disk fixture identity independent of any one
+  test's own inline CSV string, per this ticket's "permanent product
+  feature, not test artefact" framing. See
+  `tests/test_sample_balanced_fixture.py` for the dedicated proof that
+  loading this exact committed file through `run_full_pipeline` runs
+  all eight stages to completion with `CHECK MANDATE` returning `WARN`.
 
 ## Deliberately not built here
 
