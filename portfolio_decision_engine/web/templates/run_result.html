@@ -8,71 +8,17 @@
   <h1>Run result</h1>
 
   <!--
-    BUILD_BACKLOG.md ticket 6.3 -- a minimal, honest rendering of the
-    real pipeline.context.RunRecord this run produced (built via the
-    already-reviewed pipeline.context.build_run_record, ticket 4.5;
-    never re-derived here). Ticket 6.4's run strip, 6.5's provenance
-    ribbon, 6.6's full result view and 6.7's failure view are separate,
-    later tickets -- this page shows only what this ticket's own
-    acceptance criterion ("execute and render") requires: identity,
-    terminal status, and the eight stage statuses in order.
+    BUILD_BACKLOG.md ticket 6.4 -- the run strip
+    (web/templates/_run_strip.html) is now the single place this page
+    shows execution_id/analysis_fingerprint/result_digest and the eight
+    stage statuses. Ticket 6.3's own ad hoc <dl>/<table> rendering of
+    those same facts (its own comment called it deliberately temporary)
+    is removed here rather than kept alongside the run strip, so the
+    page never presents two different, potentially-inconsistent
+    renderings of the same eight stage outcomes -- see this ticket's
+    own coordinator-set scope note on that point.
   -->
-
-  <dl>
-    <dt>Execution id</dt>
-    <dd><code>{{ record.identity.execution_id }}</code></dd>
-
-    <dt>Analysis fingerprint</dt>
-    <dd>
-      {% if record.identity.analysis_fingerprint %}
-        <code>{{ record.identity.analysis_fingerprint }}</code>
-      {% else %}
-        (none — ingestion failed before any run context could be built)
-      {% endif %}
-    </dd>
-
-    <dt>Result digest</dt>
-    <dd>
-      {% if record.identity.result_digest %}
-        <code>{{ record.identity.result_digest }}</code>
-      {% else %}
-        (none — the run halted; a halted run has no analytical result to digest)
-      {% endif %}
-    </dd>
-
-    <dt>Terminal status</dt>
-    <dd>
-      {% if record.terminal_status.completed %}
-        completed — all eight stages ran
-      {% else %}
-        halted at <strong>{{ record.terminal_status.halted_at.value }}</strong>
-      {% endif %}
-    </dd>
-  </dl>
-
-  <h2>Stage results</h2>
-  <table border="1" cellpadding="4" cellspacing="0">
-    <thead>
-      <tr>
-        <th>Stage</th>
-        <th>Status</th>
-        <th>Notes</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for stage in record.stages %}
-      <tr>
-        <td>{{ stage.stage.value }}</td>
-        <td>{{ stage.status.value }}</td>
-        <td>
-          {% if stage.warnings %}
-            {% for warning in stage.warnings %}{{ warning }}<br>{% endfor %}
-          {% endif %}
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  {% include "_run_strip.html" %}
 
   <p>
     Permanent link to this run:

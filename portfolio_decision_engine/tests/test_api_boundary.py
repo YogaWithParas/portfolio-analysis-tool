@@ -276,7 +276,14 @@ def test_a_well_formed_form_payload_posted_to_runs_executes_and_renders_an_html_
 
     html = body.decode("utf-8")
     assert "Run result" in html
-    assert "Execution id" in html
+    # BUILD_BACKLOG.md ticket 6.4's run strip partial (web/templates/
+    # _run_strip.html) shows the execution id via MVP_SPEC.md §3.1's own
+    # literal "exec <id>" notation (read directly this session), not the
+    # ad hoc "Execution id" label this file's own previous literal
+    # checked for (ticket 6.3's now-removed, deliberately temporary
+    # rendering) -- the underlying claim (the execution id is genuinely
+    # shown on the page) still holds.
+    assert "exec " in html
     assert "INGEST" in html and "EXPLAIN" in html
 
     assert len(app_module.accepted_submissions) == 1

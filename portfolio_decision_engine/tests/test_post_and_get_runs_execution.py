@@ -300,9 +300,19 @@ def test_post_runs_sample_broken_data_halts_at_validate_with_no_result_digest() 
     assert reference_record.identity.analysis_fingerprint is not None
 
     assert reference_record.identity.analysis_fingerprint in html
-    assert "halted at" in html
-    assert "VALIDATE" in html
-    assert "none — the run halted" in html
+    # BUILD_BACKLOG.md ticket 6.4 -- web/templates/run_result.html's own
+    # ad hoc "halted at <stage>"/"none — the run halted; ..." rendering
+    # (this file's own previously-committed literals) is replaced by the
+    # run strip partial (web/templates/_run_strip.html), which reproduces
+    # MVP_SPEC.md §3.1's own literal "HALTED AT <STAGE>" notation instead,
+    # and OMITS any result_digest placeholder entirely when absent (never
+    # a placeholder -- this ticket's own instruction) rather than stating
+    # "none — the run halted". The underlying claims these assertions
+    # proved before -- the page honestly names the halting stage, and
+    # never fabricates a result digest for a halted run -- still hold;
+    # only the literal surrounding text changed.
+    assert "HALTED AT VALIDATE" in html
+    assert "· result " not in html
 
 
 def test_post_runs_sample_bad_input_halts_at_ingest_with_no_fingerprint_or_digest() -> None:
@@ -320,10 +330,14 @@ def test_post_runs_sample_bad_input_halts_at_ingest_with_no_fingerprint_or_diges
     assert status_code == 200
     html = body.decode("utf-8")
 
-    assert "halted at" in html
-    assert "INGEST" in html
+    # See the sibling VALIDATE-halt test's own comment (above) for why
+    # "halted at"/"none — the run halted" (this file's own previous
+    # literals) are replaced by ticket 6.4's run strip partial's
+    # MVP_SPEC.md §3.1-matching "HALTED AT <STAGE>" text and its own
+    # never-a-placeholder result_digest omission.
+    assert "HALTED AT INGEST" in html
     assert "none — ingestion failed before any run context could be built" in html
-    assert "none — the run halted" in html
+    assert "· result " not in html
 
 
 # =============================================================================

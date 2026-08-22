@@ -1,0 +1,120 @@
+{#
+  BUILD_BACKLOG.md ticket 6.4 -- the run strip.
+
+  TECH_SPEC.md §6.6 (read directly this session): "One Jinja partial,
+  rendered on every result view, driven directly by the eight
+  StageResult objects, displaying analysis_fingerprint, result_digest
+  (when present) and execution_id." This partial IS that one Jinja
+  partial -- every template that renders a pipeline.context.RunRecord
+  includes it (via `{% include "_run_strip.html" %}`), rather than
+  re-implementing any part of it.
+
+  MVP_SPEC.md §3.1 (read directly this session) gives the two literal
+  worked examples this partial reproduces the shape of: a horizontal
+  band of eight stage chips, one status symbol each --
+
+      PASS -> "✓"   WARN -> "⚠"   FAIL -> "✗"   NOT_RUN -> "·"
+
+  -- followed by one summary line. On a completed run that line carries
+  `analysis_fingerprint`, `result_digest`, `execution_id`, the as-of
+  date, an observation count and an asset count ("analysis 8f3c1a ·
+  result d41e77 · exec 01J9XQ… · as-of 2026-08-14 · 1,258 obs · 9
+  assets"); on a halted run it carries `analysis_fingerprint`,
+  `execution_id`, the halting stage, and an honest "no analytics
+  produced" -- and NEVER a `result_digest` placeholder ("analysis
+  c02e91 · exec 01J9XR… · HALTED AT VALIDATE · 2 checks failed · no
+  analytics produced").
+
+  Context: `record` (pipeline.context.RunRecord), shared automatically
+  with this partial by Jinja's default include-context behaviour --
+  every value below is read directly off `record`, never re-derived.
+
+  --- Design: the analysis-fingerprint honest-absence text -----------------
+
+  `record.identity.analysis_fingerprint` is `None` only when
+  `pipeline.context.RunRecord` was built from a run that failed at
+  INGEST before any RunContext existed (pipeline/context.py's own
+  "Design: honest absence" section, read directly this session) -- there
+  is nothing genuine to fingerprint in that one case. This partial
+  states that honestly (never a fabricated fingerprint), reusing the
+  same wording `web/templates/run_result.html` already used for this
+  exact case before this ticket (BUILD_BACKLOG.md ticket 6.3).
+
+  --- Design: result_digest is never a placeholder --------------------------
+
+  `record.identity.result_digest` is `None` for every halted run --
+  TECH_SPEC.md §6.3 (read directly this session): "a halted run carries
+  no result_digest ... it produced no analytical result to digest."
+  This partial reflects that by simply omitting the "· result ..."
+  segment entirely when absent -- never rendering a placeholder string
+  in its place, matching this ticket's own instruction ("never a
+  placeholder when absent").
+
+  --- Design: observation count / asset count on a completed run ----------
+
+  `record.provenance.semantic` is populated for every completed run
+  (STAGE 2 VALIDATE must have PASSed or WARNed to reach a terminal
+  PASS/WARN outcome -- pipeline/context.py's `_build_run_provenance`).
+  No single field anywhere on `RunRecord` records "the aligned window's
+  own observation count" (verified directly against `pipeline/context.py`
+  and `domain/market_data.py`'s `DataProvenance` this session -- neither
+  carries a bare row count, only per-ticker `TickerCoverage.
+  observation_count` and the aligned window's start/end *dates*). The
+  richest genuinely-available, honestly-sourced proxy is the largest
+  single ticker's own `observation_count` across
+  `record.provenance.semantic.coverage` -- a real field, not a
+  fabricated number -- so that is what is shown, disclosed here as a
+  judgment call rather than presented as if it were a literal "aligned
+  common window" count. Asset count is `record.inputs.holdings`' own
+  ticker count -- the current portfolio's real universe size.
+
+  --- Design: "N checks failed" on a halted run ------------------------------
+
+  Only STAGE 2 VALIDATE's own FAIL path (`pipeline/stages.py`'s
+  `_stage_validate`) attaches a `failed_checks` tuple to its
+  `StageResult.detail` (hence `RunStageRecord.key_outputs`); STAGE 1
+  INGEST's own FAIL path attaches no `detail` at all (verified directly
+  against `pipeline/stages.py` this session). This segment is therefore
+  shown only when the halting stage's own `key_outputs` genuinely
+  carries a `failed_checks` entry -- never a fabricated count for a
+  halt (e.g. at INGEST) that has no such concept.
+#}
+<div class="run-strip">
+  <p class="run-strip__chips">
+    {% for stage in record.stages -%}
+      {%- if stage.status.value == "PASS" -%}
+        {%- set symbol = "✓" -%}
+      {%- elif stage.status.value == "WARN" -%}
+        {%- set symbol = "⚠" -%}
+      {%- elif stage.status.value == "FAIL" -%}
+        {%- set symbol = "✗" -%}
+      {%- else -%}
+        {%- set symbol = "·" -%}
+      {%- endif -%}
+      <span class="run-strip__chip run-strip__chip--{{ stage.status.value|lower }}" title="{{ stage.status.value }}">{{ stage.stage.value }} {{ symbol }}</span>
+    {% endfor %}
+  </p>
+
+  <p class="run-strip__summary">
+    {%- if record.identity.analysis_fingerprint -%}
+      analysis {{ record.identity.analysis_fingerprint }}
+    {%- else -%}
+      analysis none — ingestion failed before any run context could be built
+    {%- endif -%}
+    {%- if record.identity.result_digest %} · result {{ record.identity.result_digest }}{% endif -%}
+    · exec {{ record.identity.execution_id }}
+    {%- if record.terminal_status.completed -%}
+      · as-of {{ record.inputs.as_of }}
+      · {{ record.provenance.semantic.coverage | map(attribute="observation_count") | max }} obs
+      · {{ record.inputs.holdings.tickers | length }} assets
+    {%- else -%}
+      · HALTED AT {{ record.terminal_status.halted_at.value }}
+      {%- for stage in record.stages -%}
+        {%- if stage.stage == record.terminal_status.halted_at and "failed_checks" in stage.key_outputs -%}
+          · {{ stage.key_outputs.failed_checks | length }} checks failed
+        {%- endif -%}
+      {%- endfor -%}
+      · no analytics produced
+    {%- endif -%}
+  </p>
+</div>
