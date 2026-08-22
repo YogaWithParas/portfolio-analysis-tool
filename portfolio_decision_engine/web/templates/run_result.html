@@ -20,6 +20,15 @@
   -->
   {% include "_run_strip.html" %}
 
+  <!--
+    BUILD_BACKLOG.md ticket 6.5 -- the data & provenance ribbon
+    (web/templates/_provenance_ribbon.html), positioned immediately
+    after the run strip per MVP_SPEC.md §4 S2's own top-to-bottom
+    element ordering (element 1: run strip; element 2: data &
+    provenance ribbon) -- read directly this session.
+  -->
+  {% include "_provenance_ribbon.html" %}
+
   <p>
     Permanent link to this run:
     <a href="/runs/{{ record.identity.execution_id }}">/runs/{{ record.identity.execution_id }}</a>

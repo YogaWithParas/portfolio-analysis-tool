@@ -1,0 +1,169 @@
+{#
+  BUILD_BACKLOG.md ticket 6.5 -- the data & provenance ribbon.
+
+  MVP_SPEC.md §4 S2's own second element (read directly this session):
+  "Data & provenance ribbon -- source, adjustment convention, as-of,
+  observation count, window, per-check status summary, and any flagged
+  asset named explicitly, with its available history." This partial
+  renders exactly that list, positioned immediately after the run strip
+  (S2's own element 1), per S2's own top-to-bottom ordering.
+
+  TECH_SPEC.md §6.5 (read directly this session): `RunRecord.provenance`
+  splits into `semantic` ("provider, adjustment convention, as-of,
+  coverage per ticker, aligned window") and `operational` ("retrieval
+  timestamp, cache hit/miss, cache age"). This partial draws on the
+  `semantic` half plus `record.stages`' own `VALIDATE` entry for the
+  "per-check status summary" element -- never on `operational`, which
+  none of MVP_SPEC.md §4 S2's own named elements calls for.
+
+  Context: `record` (pipeline.context.RunRecord), shared automatically
+  with this partial by Jinja's default include-context behaviour --
+  every value below is read directly off `record`, never re-derived or
+  independently recomputed.
+
+  --- Design: honest absence when no price data was ever retrieved -------
+
+  `pipeline/context.py`'s `RunProvenance` docstring (read directly this
+  session): "Both `semantic` and `operational` are `None` together only
+  when STAGE 2 VALIDATE never obtained a price history at all." This
+  partial checks `record.provenance.semantic is none` and, when true,
+  renders one honest sentence -- no source, no adjustment convention, no
+  coverage table, no check summary fabricated in its place.
+
+  --- Design: observation count / window --------------------------------
+
+  No field anywhere on `RunRecord` records "the aligned window's own
+  observation count" as a bare row count (verified directly against
+  `pipeline/context.py` this session -- only per-ticker
+  `TickerCoverage.observation_count` and the aligned window's start/end
+  *dates* exist). This partial reuses the same honestly-disclosed proxy
+  `web/templates/_run_strip.html` (ticket 6.4, read directly this
+  session) already uses: the largest single ticker's own
+  `observation_count` across `record.provenance.semantic.coverage`.
+  Window is `aligned_start` to `aligned_end`, read directly.
+
+  --- Design: "any flagged asset named explicitly, with its available
+      history" -----------------------------------------------------------
+
+  `domain/quality.py`'s own `TickerCoverage` (read directly this
+  session) carries two independently-meaningful, genuinely-reported
+  facts a ticker can be notable for: `inception_within_lookback` (this
+  security did not exist for the full requested window -- "a reported
+  fact, never itself a FAIL", per that module's own docstring) and
+  `coverage_ratio < 1.0` (this security has fewer observations than the
+  holiday-aware expected count over its own eligible window -- not
+  necessarily a failure on its own; `fail_coverage_ratio`/
+  `warn_coverage_ratio` thresholds are what turn this into a check
+  outcome, and those thresholds are not carried on `RunRecord`). This
+  partial's own judgment call: a ticker is "notable" here if either
+  condition holds, and every notable ticker is named explicitly, with
+  its own first/last observation date and observation count, in a
+  dedicated callout below the full per-ticker table (which itself
+  already shows every ticker's own available history, notable or not --
+  see `domain/quality.py`'s "report every ticker, including passing
+  ones" precedent, also honoured here). Never a fabricated PASS/FAIL
+  verdict against a threshold this partial cannot see.
+
+  --- Design: "per-check status summary" ----------------------------------
+
+  `record.stages`' own `VALIDATE` entry -- the one and only stage that
+  ever produces `RunRecord.provenance.semantic` -- carries `status`
+  (`PASS`/`WARN`/`FAIL`; `NOT_RUN` is structurally impossible whenever
+  `semantic` is populated, since VALIDATE must have run to produce it)
+  and, per `pipeline/context.py`'s own "Design:
+  `RunStageRecord.key_outputs`/`.warnings`" section (read directly this
+  session), a `warnings` tuple carrying VALIDATE's own human-readable
+  summary sentence ("N data-quality check(s) failed/warned: [...]") for
+  `WARN`/`FAIL`, empty for `PASS`. This partial reflects `.status` and,
+  when present, that exact sentence -- never inventing a per-check
+  measured-value/threshold breakdown `RunRecord` does not carry (that
+  finer-grained view is ticket 6.7's own scope, per this ticket's own
+  coordinator-set instructions).
+#}
+<div class="provenance-ribbon">
+  <h2>Data &amp; provenance</h2>
+
+  {% if record.provenance.semantic is none -%}
+    <p class="provenance-ribbon__absent">
+      No price data was ever retrieved for this run
+      {%- if record.terminal_status.halted_at %} -- it halted at {{ record.terminal_status.halted_at.value }},
+      before STAGE 2 VALIDATE could run{% endif -%}.
+      Source, adjustment convention, coverage and per-check status cannot be reported.
+    </p>
+  {%- else -%}
+    {% set semantic = record.provenance.semantic -%}
+    {% set observation_count_proxy = semantic.coverage | map(attribute="observation_count") | max -%}
+
+    <dl class="provenance-ribbon__summary">
+      <dt>Source</dt>
+      <dd>{{ semantic.provider_name }}</dd>
+
+      <dt>Adjustment convention</dt>
+      <dd>{{ semantic.adjustment_convention_id }}</dd>
+
+      <dt>As-of</dt>
+      <dd>{{ semantic.as_of }}</dd>
+
+      <dt>Window</dt>
+      <dd>{{ semantic.aligned_start }} to {{ semantic.aligned_end }}</dd>
+
+      <dt>Observation count</dt>
+      <dd>{{ observation_count_proxy }} obs (largest single ticker's own observation count across the aligned window)</dd>
+    </dl>
+
+    <h3>Per-ticker available history</h3>
+    <table class="provenance-ribbon__coverage">
+      <thead>
+        <tr>
+          <th>Ticker</th>
+          <th>First observation</th>
+          <th>Last observation</th>
+          <th>Observation count</th>
+          <th>Coverage ratio</th>
+          <th>Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for tc in semantic.coverage -%}
+          <tr>
+            <td>{{ tc.ticker }}</td>
+            <td>{{ tc.first_observation }}</td>
+            <td>{{ tc.last_observation }}</td>
+            <td>{{ tc.observation_count }}</td>
+            <td>{{ "%.3f"|format(tc.coverage_ratio) }}</td>
+            <td>
+              {%- if tc.inception_within_lookback -%}inception within lookback{%- endif -%}
+              {%- if tc.inception_within_lookback and tc.coverage_ratio < 1.0 -%}; {%- endif -%}
+              {%- if tc.coverage_ratio < 1.0 -%}coverage below full ({{ "%.1f"|format(tc.coverage_ratio * 100) }}%){%- endif -%}
+            </td>
+          </tr>
+        {% endfor -%}
+      </tbody>
+    </table>
+
+    {% set notable = namespace(tickers=[]) -%}
+    {% for tc in semantic.coverage -%}
+      {% if tc.inception_within_lookback or tc.coverage_ratio < 1.0 -%}
+        {% set notable.tickers = notable.tickers + [tc] -%}
+      {%- endif %}
+    {% endfor -%}
+    {% if notable.tickers -%}
+      <p class="provenance-ribbon__notable">
+        Notable: {% for tc in notable.tickers -%}
+          {{ tc.ticker }} ({{ tc.observation_count }} obs, {{ tc.first_observation }} to {{ tc.last_observation }}, {{ "%.1f"|format(tc.coverage_ratio * 100) }}% coverage{% if tc.inception_within_lookback %}, inception within lookback{% endif %})
+          {%- if not loop.last %}, {% endif -%}
+        {% endfor %}.
+      </p>
+    {%- endif %}
+
+    <h3>Check summary</h3>
+    {% for stage in record.stages -%}
+      {% if stage.stage.value == "VALIDATE" -%}
+        <p class="provenance-ribbon__check-summary">
+          VALIDATE: {{ stage.status.value }}.
+          {%- if stage.warnings %} {{ stage.warnings[0] }}.{% else %} All registered data-quality checks passed.{% endif -%}
+        </p>
+      {%- endif %}
+    {% endfor -%}
+  {%- endif %}
+</div>
