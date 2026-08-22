@@ -16,11 +16,42 @@ This file proves, concretely:
    wrong-shaped `as_of`; both/neither of `csv_text`/`fixture_id`
    supplied) is rejected — directly, as `pydantic.ValidationError`, and
    over HTTP, as FastAPI's own automatic `422 Unprocessable Entity`.
-3. The domain layer is never reached for the malformed case: FastAPI's
-   own validation runs *before* `api/app.py`'s handler body executes,
-   so a malformed request never appends to `accepted_submissions` and
-   never touches `run_full_pipeline` (monkeypatched here to raise if
-   called at all, as a hard tripwire).
+3. The domain layer is never reached for the malformed case: a
+   malformed request never appends to `accepted_submissions` and never
+   touches `run_full_pipeline` (monkeypatched here to raise if called
+   at all, as a hard tripwire).
+
+--- Updated for BUILD_BACKLOG.md ticket 6.3 ---------------------------------
+
+`POST /runs`'s own accepted request shape genuinely changed under
+ticket 6.3: `api/app.py`'s own module docstring (ticket 6.1's original
+comment on `submit_run`) already disclosed this route was a
+"PROVISIONAL stub ... ticket 6.3 replaces this body with a real call to
+`run_full_pipeline` ... and template rendering of the result." Ticket
+6.3 also replaced the route's request shape itself -- it no longer
+accepts a JSON body typed as `RunSubmissionRequest` directly (FastAPI's
+own automatic body-schema validation); it now accepts `Form(...)`/
+`File(...)` fields (matching what `web/templates/start_run.html`'s HTML
+form actually posts) and validates them, server-side, against
+`RunSubmissionRequest` inside the handler
+(`api/app.py`'s own `_resolve_run_submission_request`). Section 1
+below (direct schema validation) is untouched by this -- `schemas.py`
+itself did not change. Section 2 & 3 below (the HTTP round trip) are
+updated: `_post_json` is replaced by `_post_form` (posting
+`application/x-www-form-urlencoded` bodies, mirroring the real route's
+now-accepted shape), and the two tests whose entire premise was "this
+stub never invokes `run_full_pipeline`" / "returns a 202 stub
+acknowledgment" are updated to prove the opposite -- genuine pipeline
+execution and real HTML rendering -- since that IS ticket 6.3's own
+acceptance criterion ("Calls the same `PipelineRunner` the JSON API
+will call"). What this file's HTTP section still proves, unchanged in
+substance: a malformed submission is rejected with HTTP 422 before
+`run_full_pipeline` is ever invoked ("rejected by schema, not by the
+domain" -- ticket 6.1's own acceptance criterion, still true here, just
+via `_resolve_run_submission_request`'s manual `RunSubmissionRequest`
+validation instead of FastAPI's automatic body-model validation for the
+cross-field csv_text/fixture_id case, and via FastAPI's own automatic
+`Form(...)` validation for a genuinely missing required field).
 
 --- Why not `fastapi.testclient.TestClient` ---------------------------------
 
@@ -40,14 +71,16 @@ dependency version." Installing an unpinned package, or adding one to
 
 The ticket brief itself anticipates this kind of constraint and offers
 the fallback of testing the schema directly. This file goes one step
-further than the bare fallback: `_post_json`, below, drives the actual,
-real, production `api.app.app` `FastAPI` object through the standard
-ASGI 3 protocol directly — precisely what `TestClient`/`uvicorn`
-themselves do underneath — using nothing beyond the Python standard
-library (`asyncio`, `json`). So the HTTP-boundary tests below still
-exercise FastAPI's real routing and Pydantic-validation machinery
-end-to-end, not a hand-rolled stand-in for it, without adding any
-dependency.
+further than the bare fallback: `_post_form`, below (originally
+`_post_json` under ticket 6.1's own JSON-body request shape -- see
+"Updated for ... ticket 6.3", above, for why it is now form-encoded),
+drives the actual, real, production `api.app.app` `FastAPI` object
+through the standard ASGI 3 protocol directly — precisely what
+`TestClient`/`uvicorn` themselves do underneath — using nothing beyond
+the Python standard library (`asyncio`, `json`, `urllib.parse`). So the
+HTTP-boundary tests below still exercise FastAPI's real routing and
+Pydantic-validation machinery end-to-end, not a hand-rolled stand-in
+for it, without adding any dependency.
 """
 
 from __future__ import annotations
@@ -57,6 +90,7 @@ import json as json_module
 from collections.abc import Iterator, MutableMapping
 from datetime import date
 from typing import Any
+from urllib.parse import urlencode
 
 import pytest
 from pydantic import ValidationError
@@ -65,14 +99,15 @@ from portfolio_decision_engine.api import app as app_module
 from portfolio_decision_engine.api.schemas import RunSubmissionRequest
 
 
-def _post_json(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    """Send a POST request with a JSON body to `api_module.app` via raw ASGI 3.
-
-    See this module's docstring, "Why not TestClient", for why this
-    exists instead of `fastapi.testclient.TestClient`. Returns
-    `(status_code, parsed_json_body)`.
+def _post_form(path: str, fields: dict[str, str]) -> tuple[int, bytes, list[tuple[bytes, bytes]]]:
+    """Send a POST request with an `application/x-www-form-urlencoded` body to
+    `app_module.app` via raw ASGI 3 -- the shape `POST /runs` now accepts under
+    BUILD_BACKLOG.md ticket 6.3 (see this module's own docstring). See "Why not
+    TestClient", above, for why this hand-rolled ASGI driver exists at all. Returns
+    `(status_code, raw_response_body_bytes, response_headers)`; callers decide how to
+    interpret the body (JSON for a 422, HTML for a 200).
     """
-    body = json_module.dumps(payload).encode("utf-8")
+    body = urlencode(fields).encode("utf-8")
     scope: dict[str, Any] = {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
@@ -84,7 +119,7 @@ def _post_json(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]
         "query_string": b"",
         "root_path": "",
         "headers": [
-            (b"content-type", b"application/json"),
+            (b"content-type", b"application/x-www-form-urlencoded"),
             (b"content-length", str(len(body)).encode("ascii")),
         ],
         "client": ("testclient", 12345),
@@ -110,19 +145,26 @@ def _post_json(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]
     status_code = next(
         message["status"] for message in messages if message["type"] == "http.response.start"
     )
+    headers = next(
+        message["headers"] for message in messages if message["type"] == "http.response.start"
+    )
     response_body = b"".join(
         message.get("body", b"") for message in messages if message["type"] == "http.response.body"
     )
-    parsed = json_module.loads(response_body) if response_body else {}
-    return status_code, parsed
+    return status_code, response_body, headers
 
 
 @pytest.fixture(autouse=True)
 def _reset_accepted_submissions() -> Iterator[None]:
-    """Each test starts from an empty `accepted_submissions` list, and leaves it empty after."""
+    """Each test starts from an empty `accepted_submissions` list/run-record store, and
+    leaves both empty after -- BUILD_BACKLOG.md ticket 6.3 added `_run_records`
+    (`api/app.py`'s own ephemeral, in-process run-result cache) alongside
+    `accepted_submissions`; both are module-level, so both must be reset per test."""
     app_module.accepted_submissions.clear()
+    app_module._run_records.clear()
     yield
     app_module.accepted_submissions.clear()
+    app_module._run_records.clear()
 
 
 # --- 1. Direct schema validation -------------------------------------------
@@ -211,12 +253,15 @@ def test_a_payload_naming_neither_csv_text_nor_fixture_id_raises_pydantic_valida
         )
 
 
-# --- 2 & 3. HTTP round trip: FastAPI's own 422, and the domain never reached ---
+# --- 2 & 3. HTTP round trip: rejected-by-schema 422s, and (ticket 6.3) genuine execution ---
 
 
-def test_a_well_formed_payload_posted_to_runs_is_accepted_with_202() -> None:
-    """A schema-valid payload reaches the stub handler and is acknowledged."""
-    status_code, body = _post_json(
+def test_a_well_formed_form_payload_posted_to_runs_executes_and_renders_an_html_result() -> None:
+    """BUILD_BACKLOG.md ticket 6.3: a schema-valid FORM submission now genuinely executes
+    the real pipeline and renders an HTML result -- the opposite of what ticket 6.1's own
+    stub proved (see this module's docstring, "Updated for ... ticket 6.3"). Uses the
+    `sample-balanced` fixture (zero network access, TECH_SPEC.md §7)."""
+    status_code, body, headers = _post_form(
         "/runs",
         {
             "fixture_id": "sample-balanced",
@@ -225,24 +270,47 @@ def test_a_well_formed_payload_posted_to_runs_is_accepted_with_202() -> None:
         },
     )
 
-    assert status_code == 202
-    assert body == {"accepted": True, "mandate_id": "balanced-mandate-v1"}
+    assert status_code == 200
+    content_type_values = [value for key, value in headers if key == b"content-type"]
+    assert any(b"text/html" in value for value in content_type_values)
+
+    html = body.decode("utf-8")
+    assert "Run result" in html
+    assert "Execution id" in html
+    assert "INGEST" in html and "EXPLAIN" in html
+
     assert len(app_module.accepted_submissions) == 1
+    assert app_module.accepted_submissions[0].fixture_id == "sample-balanced"
+    assert len(app_module._run_records) == 1
 
 
 def test_a_malformed_payload_missing_mandate_id_posted_to_runs_gets_422() -> None:
-    """A payload missing the required mandate_id field is rejected with HTTP 422, not 500 or 200."""
-    status_code, body = _post_json(
+    """A payload missing the required mandate_id field is rejected with HTTP 422, not 500 or 200.
+
+    `mandate_id` is a required `Form(...)` parameter -- FastAPI's own
+    automatic request validation rejects this before `submit_run`'s own
+    body ever runs, exactly as it did for the JSON-body shape ticket 6.1
+    originally tested.
+    """
+    status_code, body, _ = _post_form(
         "/runs", {"fixture_id": "sample-balanced", "config_version": "v1"}
     )
+    parsed = json_module.loads(body)
 
     assert status_code == 422
-    assert any(error["loc"] == ["body", "mandate_id"] for error in body["detail"])
+    assert any(error["loc"] == ["body", "mandate_id"] for error in parsed["detail"])
 
 
 def test_a_malformed_payload_with_non_date_as_of_posted_to_runs_gets_422() -> None:
-    """A payload whose as_of is not a valid date shape is rejected with HTTP 422."""
-    status_code, body = _post_json(
+    """A payload whose as_of is not a valid ISO-8601 date string is rejected with HTTP 422.
+
+    `api/app.py`'s own `_parse_as_of_form_field` performs this
+    validation manually (not FastAPI's automatic `Form` type coercion --
+    see that function's own docstring for why) and raises
+    `RunSubmissionFormError`, which `submit_run` turns into a 422 body
+    shaped like FastAPI's own automatic validation-error body.
+    """
+    status_code, body, _ = _post_form(
         "/runs",
         {
             "fixture_id": "sample-balanced",
@@ -251,19 +319,22 @@ def test_a_malformed_payload_with_non_date_as_of_posted_to_runs_gets_422() -> No
             "as_of": "not-a-date",
         },
     )
+    parsed = json_module.loads(body)
 
     assert status_code == 422
-    assert any(error["loc"] == ["body", "as_of"] for error in body["detail"])
+    assert any(error["loc"] == ["body", "as_of"] for error in parsed["detail"])
 
 
 def test_a_malformed_payload_never_reaches_the_handler_body() -> None:
-    """A rejected payload never appends to accepted_submissions -- the handler body never ran."""
-    status_code, _ = _post_json(
+    """A rejected payload never appends to accepted_submissions -- run_full_pipeline was
+    never reached, since the handler returns its 422 before that point."""
+    status_code, _, _ = _post_form(
         "/runs", {"fixture_id": "sample-balanced", "config_version": "v1"}
     )
 
     assert status_code == 422
     assert app_module.accepted_submissions == []
+    assert app_module._run_records == {}
 
 
 def test_a_malformed_payload_never_invokes_run_full_pipeline(
@@ -282,29 +353,36 @@ def test_a_malformed_payload_never_invokes_run_full_pipeline(
 
     monkeypatch.setattr(app_module, "run_full_pipeline", _tripwire)
 
-    status_code, _ = _post_json(
+    status_code, _, _ = _post_form(
         "/runs", {"fixture_id": "sample-balanced", "config_version": "v1"}
     )
 
     assert status_code == 422
 
 
-def test_a_well_formed_payload_also_does_not_invoke_run_full_pipeline_via_this_stub(
+def test_a_well_formed_payload_invokes_run_full_pipeline_exactly_once_with_the_submitted_mandate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """This ticket's stub route never calls run_full_pipeline even for a valid payload.
-
-    Documents the ticket's own boundary: wiring the real domain call is
-    ticket 6.3's job, not this one's. A tripwire proves the stub
-    genuinely does not call it yet.
+    """BUILD_BACKLOG.md ticket 6.3's own acceptance criterion, verbatim as given for this
+    ticket: "Calls the same PipelineRunner the JSON API will call." A schema-valid FORM
+    submission genuinely reaches `api/app.py`'s single call site into
+    `pipeline.stages.run_full_pipeline` -- called exactly once, with the submitted
+    mandate id threaded through unchanged. `run_full_pipeline` is monkeypatched here to a
+    recording spy (not a tripwire) that still calls through to the real function, so this
+    test additionally proves the real pipeline genuinely runs end to end (a real
+    `FullRunResult` is returned and rendered), not merely that some callable was invoked.
     """
+    real_run_full_pipeline = app_module.run_full_pipeline
+    calls: list[dict[str, Any]] = []
 
-    def _tripwire(*args: object, **kwargs: object) -> None:
-        raise AssertionError("this ticket's stub must not invoke run_full_pipeline")
+    def _spy(*args: object, **kwargs: Any) -> Any:
+        assert args == (), "run_full_pipeline must be called with keyword arguments only"
+        calls.append(dict(kwargs))
+        return real_run_full_pipeline(**kwargs)
 
-    monkeypatch.setattr(app_module, "run_full_pipeline", _tripwire)
+    monkeypatch.setattr(app_module, "run_full_pipeline", _spy)
 
-    status_code, _ = _post_json(
+    status_code, body, _ = _post_form(
         "/runs",
         {
             "fixture_id": "sample-balanced",
@@ -313,4 +391,8 @@ def test_a_well_formed_payload_also_does_not_invoke_run_full_pipeline_via_this_s
         },
     )
 
-    assert status_code == 202
+    assert status_code == 200
+    assert len(calls) == 1
+    assert calls[0]["mandate_id"] == "balanced-mandate-v1"
+    assert calls[0]["config_version"] == "v1"
+    assert "Run result" in body.decode("utf-8")

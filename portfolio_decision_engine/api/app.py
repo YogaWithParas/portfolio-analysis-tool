@@ -1,4 +1,4 @@
-"""The FastAPI application instance — BUILD_BACKLOG.md tickets 6.1 and 6.2.
+"""The FastAPI application instance — BUILD_BACKLOG.md tickets 6.1, 6.2 and 6.3.
 
 TECH_SPEC.md §3.1 names `api/` as: "FastAPI. Routes, Pydantic schemas,
 template rendering." This module holds the `FastAPI()` app instance and
@@ -50,21 +50,114 @@ route above; ticket 6.3 owns wiring that submission all the way through
 to `run_full_pipeline` and result rendering, so this ticket does not
 require the browser's form-encoded body to already match
 `RunSubmissionRequest`'s JSON shape.
+
+--- Ticket 6.3 (`POST /runs` — execute and render; `GET /runs/{execution_id}`) -----
+
+Acceptance criterion, as given for this ticket: "Calls the same
+`PipelineRunner` the JSON API will call." TECH_SPEC.md §10's own API
+surface table (read directly this session) lists `POST /runs` as
+"Executes a run; renders the result or failure view" and
+`GET /runs/{execution_id}` as "Cached run result view", and states
+directly beneath that table: "The HTML routes and the JSON routes call
+the same `PipelineRunner`. The JSON endpoints are approximately a thin
+wrapper." The not-yet-built `POST /api/v1/runs` (ticket 8.5) will call
+`portfolio_decision_engine.pipeline.stages.run_full_pipeline` directly;
+this route calls the exact same function, at exactly one call site
+(`_execute_run_full_pipeline`, below) — never re-implementing any stage
+logic in this module.
+
+--- Reconciling ticket 6.1's JSON-body route with ticket 6.2's HTML form ----
+
+`submit_run`'s signature (below) is REPLACED in this ticket: it no
+longer accepts a JSON body typed as `RunSubmissionRequest` (ticket
+6.1's own docstring already flagged this as a provisional stub, to be
+replaced by "ticket 6.3 ... a real call to `run_full_pipeline` ...").
+The browser page `web/templates/start_run.html` (ticket 6.2) posts a
+plain HTML form (now `multipart/form-data`, see below), not JSON — so
+`submit_run` now accepts `Form(...)`/`File(...)` parameters and
+constructs/validates a `RunSubmissionRequest` server-side
+(`_resolve_run_submission_request`), instead of letting FastAPI
+validate a JSON body directly against that schema. This is a
+coordinator-granted latitude for this ticket, not a requirement stated
+by TECH_SPEC.md/MVP_SPEC.md/BUILD_BACKLOG.md. `tests/test_api_boundary.py`
+(ticket 6.1's own boundary test) is updated accordingly — see that
+file's own module docstring for what changed and why.
+
+`start_run.html`'s `<form>` gained `enctype="multipart/form-data"` in
+this ticket (ticket 6.2's own review flagged the missing attribute
+despite the form having a file input) so the `csv_file` upload input is
+genuinely functional, not merely present.
+
+--- Fixture path vs. upload path -----------------------------------------
+
+- Fixture path (`fixture_id` selected, and no CSV pasted/uploaded that
+  would take precedence — see `_resolve_run_submission_request`'s own
+  docstring for the exact precedence rule): `csv_text` is read from that
+  fixture's own committed `portfolio.csv`; `provider` is a
+  `FixtureProvider` pointed at that fixture's own `prices.csv` (when
+  present — `sample-bad-input` has none, since its own dedicated test
+  file, `tests/test_sample_bad_input_fixture.py`, never reaches
+  VALIDATE); `as_of`/`lookback` are the exact literals each fixture's
+  own dedicated test file already established (`_FIXTURE_AS_OF`/
+  `_FIXTURE_LOOKBACK`, below) — never invented afresh here.
+- Upload path (`csv_text` pasted or `csv_file` uploaded): `provider` is
+  `YFinanceProvider` (the real, non-fixture adapter, ticket 2.3);
+  `as_of` defaults to `date.today()` when the optional form field is
+  blank; `lookback` defaults to `_DEFAULT_LOOKBACK` (below) — a
+  disclosed judgment call, not a spec-mandated literal, chosen to match
+  the three fixture tests' own three-year convention.
+
+`code_version`/`seed`/`risk_free_rate` (below, `_CODE_VERSION_PLACEHOLDER`/
+`_DEFAULT_SEED`/`_DEFAULT_RISK_FREE_RATE`) are likewise disclosed,
+non-magic defaults: no ticket has built real git-SHA capture yet (a
+known, honestly-disclosed gap — `_CODE_VERSION_PLACEHOLDER` says so in
+its own value), and `seed`/`risk_free_rate` match the three fixture
+tests' own already-reviewed literals (`1`/`0.02`).
+
+--- Rendering, and the ephemeral run-result store --------------------------
+
+`submit_run` builds a `pipeline.context.RunRecord` from
+`run_full_pipeline`'s own `FullRunResult` via the ALREADY-BUILT, PURE
+`pipeline.context.build_run_record` (ticket 4.5) — never re-deriving
+`analysis_fingerprint`/`result_digest`/stage-status logic in this
+module. `web/templates/run_result.html` renders that `RunRecord`: the
+real `execution_id`, `analysis_fingerprint` (when present),
+`result_digest` (when present), `terminal_status`, and the eight stage
+statuses in `StageName` order. It deliberately does NOT build ticket
+6.4's run strip, 6.5's provenance ribbon, 6.6's full result view, or
+6.7's failure view — those are separate, later tickets; this is a
+minimal, honest rendering sufficient to prove "execute and render."
+
+`_run_records` (below) is a plain, module-level, in-process `dict`
+keyed by `execution_id` — an intentionally ephemeral cache (lost on
+process restart); no durable `RunRecord` JSON persistence exists yet
+(ticket 6.8's own, later job, which also owns the separate
+`GET /runs/{execution_id}/record` download route — NOT built here).
+`GET /runs/{execution_id}` (below) looks a run up in this same dict and
+renders the identical template; an unknown `execution_id` raises
+`fastapi.HTTPException(404)`, never a crash or a fabricated result.
 """
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 import yaml  # type: ignore[import-untyped]  # PyYAML ships no inline type stubs
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import JSONResponse
 from fastapi.templating import Jinja2Templates
+from pydantic import ValidationError
 
+from portfolio_decision_engine.adapters.fixtures import FixtureProvider
 from portfolio_decision_engine.adapters.mandates import DEFAULT_MANDATES_CONFIG_PATH
+from portfolio_decision_engine.adapters.market_data import YFinanceProvider
 from portfolio_decision_engine.api.schemas import RunSubmissionRequest
-from portfolio_decision_engine.pipeline.stages import run_full_pipeline  # noqa: F401
+from portfolio_decision_engine.domain.market_data import PriceProvider
+from portfolio_decision_engine.domain.optimizer import Objective
+from portfolio_decision_engine.pipeline.context import RunRecord, build_run_record
+from portfolio_decision_engine.pipeline.stages import FullRunResult, run_full_pipeline
 
 app = FastAPI(title="Portfolio Decision Engine")
 
@@ -151,31 +244,302 @@ def start_run_page(request: Request) -> Any:
     )
 
 
-# Every payload `submit_run` (below) was actually invoked with — i.e.
-# every payload that passed `RunSubmissionRequest`'s own validation and
-# reached this module's handler body. Tests read this list directly to
-# prove a rejected (malformed) payload never reached the handler at
-# all, as opposed to merely never reaching the domain layer beyond it.
+# Every payload `submit_run` (below) genuinely validated (via
+# `_resolve_run_submission_request`) into a `RunSubmissionRequest` --
+# i.e. every submission that passed schema validation and reached the
+# point of being handed to `_execute_run_full_pipeline`. Tests read this
+# list directly to prove a rejected (malformed) submission never
+# reached that point, as opposed to merely never reaching the domain
+# layer beyond it. See this module's docstring, ticket 6.1's original
+# comment on this same list (still true under ticket 6.3's own,
+# Form-based submission path).
 accepted_submissions: list[RunSubmissionRequest] = []
 
+# `GET /runs/{execution_id}` (below) own ephemeral, in-process cache --
+# see this module's docstring, "Rendering, and the ephemeral run-result
+# store".
+_run_records: dict[str, RunRecord] = {}
 
-@app.post("/runs", status_code=status.HTTP_202_ACCEPTED)
-def submit_run(payload: RunSubmissionRequest) -> JSONResponse:
-    """PROVISIONAL stub — see this module's docstring.
+# Ticket 6.3's own disclosed, non-magic defaults -- see this module's
+# docstring for the reasoning behind each.
+_CODE_VERSION_PLACEHOLDER = "unknown-no-git-sha-capture-yet"
+_DEFAULT_SEED = 1
+_DEFAULT_RISK_FREE_RATE = 0.02
+# Matches the three fixture tests' own three-year lookback convention
+# (`tests/test_sample_balanced_fixture.py`'s `timedelta(days=365 * 3)`)
+# -- used only for the upload path, where no fixture-specific value
+# exists to reuse.
+_DEFAULT_LOOKBACK = timedelta(days=365 * 3)
 
-    FastAPI resolves `payload: RunSubmissionRequest` by validating the
-    request body against that schema *before* this function body ever
-    executes. A malformed body never reaches this line; FastAPI itself
-    returns its own automatic `422 Unprocessable Entity` response
-    instead. This function's body therefore only ever runs for an
-    already-schema-valid payload, and — being a provisional stub — it
-    does nothing with that payload beyond recording it and
-    acknowledging receipt. Ticket 6.3 replaces this body with a real
-    call to `run_full_pipeline` (imported above) and template
-    rendering of the result.
+# Reused verbatim from each fixture's own dedicated, already-reviewed
+# test file (`tests/test_sample_balanced_fixture.py`,
+# `tests/test_sample_broken_data_fixture.py`,
+# `tests/test_sample_bad_input_fixture.py`) -- never invented afresh
+# here. `sample-bad-input`'s own values are themselves documented, in
+# that file, as "arbitrary, unused" (INGEST fails before they are ever
+# consulted) -- reused here anyway, for the same reason: consistency
+# with the one already-agreed source of truth, not a fresh guess.
+_FIXTURE_AS_OF: dict[str, date] = {
+    "sample-balanced": date(2022, 12, 30),
+    "sample-broken-data": date(2022, 8, 12),
+    "sample-bad-input": date(2022, 8, 12),
+}
+_FIXTURE_LOOKBACK: dict[str, timedelta] = {
+    "sample-balanced": timedelta(days=365 * 3),
+    "sample-broken-data": timedelta(days=221),
+    "sample-bad-input": timedelta(days=221),
+}
+
+
+def _fixture_price_provider(fixture_id: str) -> FixtureProvider:
+    """A `FixtureProvider` pointed at `fixture_id`'s own `prices.csv`, when one exists.
+
+    `sample-bad-input` has no `prices.csv` at all (its own dedicated
+    test file never reaches VALIDATE, so no price panel was ever
+    needed) -- `FixtureProvider.__init__` reads its panel eagerly at
+    construction time, so pointing it at a nonexistent path would raise
+    before `run_full_pipeline` even starts. Falls back to
+    `FixtureProvider()`'s own default (`sample-balanced`'s panel) in
+    that case, mirroring `tests/test_sample_bad_input_fixture.py`'s own
+    `provider=FixtureProvider()` call -- unused by that fixture's own
+    run either way, since INGEST fails first.
     """
-    accepted_submissions.append(payload)
-    return JSONResponse(
-        status_code=status.HTTP_202_ACCEPTED,
-        content={"accepted": True, "mandate_id": payload.mandate_id},
+    prices_path = FIXTURES_DIR / fixture_id / "prices.csv"
+    if prices_path.is_file():
+        return FixtureProvider(panel_path=prices_path)
+    return FixtureProvider()
+
+
+class RunSubmissionFormError(Exception):
+    """Raised by `_resolve_run_submission_request` for a genuinely malformed submission.
+
+    Carries a list of error dicts shaped like FastAPI's own automatic
+    `RequestValidationError` body (`{"loc": [...], "msg": ..., "type":
+    ...}`, each `loc` prefixed with `"body"`) so `submit_run`'s own
+    `422` response looks the same regardless of whether FastAPI's
+    automatic `Form(...)` validation or this module's own manual
+    `RunSubmissionRequest` validation caught the problem -- both are
+    still "rejected by schema, not by the domain" (ticket 6.1's own
+    acceptance criterion), just at two different points given this
+    ticket's Form-based submission shape.
+    """
+
+    def __init__(self, errors: list[dict[str, Any]]) -> None:
+        self.errors = errors
+        super().__init__(errors)
+
+
+def _parse_as_of_form_field(raw: str | None) -> date | None:
+    """Parse the `as_of` form field's raw string into a `date`, or `None` if blank.
+
+    A raw, un-typed `str | None = Form(None)` parameter (not
+    `date | None = Form(None)`) is used for this field deliberately:
+    `web/templates/start_run.html`'s `<input type="date">` sends an
+    EMPTY STRING (not an absent field) when left blank, which FastAPI's
+    own automatic `date`-typed `Form` parsing would reject as malformed
+    -- exactly the common, valid "no as_of supplied" case. Parsed here
+    instead, by hand, so blank truly means "omitted" (`None`), not
+    "invalid".
+    """
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        raise RunSubmissionFormError(
+            [
+                {
+                    "loc": ["body", "as_of"],
+                    "msg": f"value is not a valid ISO-8601 date: {raw!r}",
+                    "type": "value_error",
+                }
+            ]
+        ) from None
+
+
+def _resolve_run_submission_request(
+    *,
+    fixture_id: str | None,
+    csv_text: str | None,
+    uploaded_csv_text: str | None,
+    mandate_id: str,
+    as_of_raw: str | None,
+    config_version: str,
+) -> RunSubmissionRequest:
+    """Build and validate a `RunSubmissionRequest` from the raw `Form`/`File` fields `submit_run`
+    received.
+
+    --- Precedence: explicit CSV content beats a fixture selection -----------
+
+    `web/templates/start_run.html`'s fixture radio group always has one
+    option pre-checked (`{% if loop.first %}checked{% endif %}`) --
+    plain HTML radio buttons cannot be "unchecked" by the user without
+    JavaScript (this project has none, per TECH_SPEC.md §1.1). A
+    payload that pastes/uploads a CSV therefore ALSO always carries a
+    non-empty `fixture_id` from that pre-checked radio -- which would
+    otherwise always trip `RunSubmissionRequest`'s own "exactly one of
+    csv_text/fixture_id" invariant. Resolved here, as a disclosed
+    judgment call: explicit CSV content (uploaded file, else pasted
+    text) always takes precedence over the radio's own default
+    selection; the fixture id is only passed through to the schema when
+    no CSV content was actually supplied.
+    """
+    as_of = _parse_as_of_form_field(as_of_raw)
+
+    resolved_csv_text = uploaded_csv_text if uploaded_csv_text else (csv_text or None)
+    resolved_fixture_id: str | None = None
+    if resolved_csv_text is None:
+        candidate_fixture_id = fixture_id or None
+        if candidate_fixture_id is not None:
+            known_fixture_ids = {entry["id"] for entry in _discover_fixtures()}
+            if candidate_fixture_id not in known_fixture_ids:
+                raise RunSubmissionFormError(
+                    [
+                        {
+                            "loc": ["body", "fixture_id"],
+                            "msg": f"unknown fixture id: {candidate_fixture_id!r}",
+                            "type": "value_error",
+                        }
+                    ]
+                )
+        resolved_fixture_id = candidate_fixture_id
+
+    try:
+        return RunSubmissionRequest.model_validate(
+            {
+                "csv_text": resolved_csv_text,
+                "fixture_id": resolved_fixture_id,
+                "mandate_id": mandate_id,
+                "as_of": as_of,
+                "config_version": config_version,
+            }
+        )
+    except ValidationError as exc:
+        raise RunSubmissionFormError(
+            [
+                {"loc": ["body", *error["loc"]], "msg": error["msg"], "type": error["type"]}
+                for error in exc.errors()
+            ]
+        ) from exc
+
+
+def _execute_run_full_pipeline(submission: RunSubmissionRequest) -> FullRunResult:
+    """The single call site into `pipeline.stages.run_full_pipeline` -- see this module's
+    docstring, "Fixture path vs. upload path", for the full reasoning behind every value
+    threaded through below. No stage logic is reimplemented here; this function only
+    resolves which `csv_text`/`provider`/`as_of`/`lookback` to hand to the real pipeline.
+    """
+    provider: PriceProvider
+    if submission.fixture_id is not None:
+        fixture_id = submission.fixture_id
+        fixture_dir = FIXTURES_DIR / fixture_id
+        csv_text = (fixture_dir / "portfolio.csv").read_text(encoding="utf-8")
+        as_of = _FIXTURE_AS_OF.get(fixture_id, date.today())
+        lookback = _FIXTURE_LOOKBACK.get(fixture_id, _DEFAULT_LOOKBACK)
+        provider = _fixture_price_provider(fixture_id)
+    else:
+        assert submission.csv_text is not None, (
+            "RunSubmissionRequest's own model_validator guarantees exactly one of "
+            "csv_text/fixture_id is set; fixture_id is None here, so csv_text must not be"
+        )
+        csv_text = submission.csv_text
+        as_of = submission.as_of if submission.as_of is not None else date.today()
+        lookback = _DEFAULT_LOOKBACK
+        provider = YFinanceProvider()
+
+    return run_full_pipeline(
+        csv_text=csv_text,
+        mandate_id=submission.mandate_id,
+        as_of=as_of,
+        lookback=lookback,
+        config_version=submission.config_version,
+        code_version=_CODE_VERSION_PLACEHOLDER,
+        seed=_DEFAULT_SEED,
+        provider=provider,
+        risk_free_rate=_DEFAULT_RISK_FREE_RATE,
+        objective=Objective.MAX_SHARPE,
     )
+
+
+@app.post("/runs")
+async def submit_run(
+    request: Request,
+    fixture_id: str | None = Form(None),
+    csv_text: str | None = Form(None),
+    csv_file: UploadFile | None = File(None),
+    mandate_id: str = Form(...),
+    as_of: str | None = Form(None),
+    config_version: str = Form(...),
+) -> Any:
+    """`POST /runs` -- BUILD_BACKLOG.md ticket 6.3. See this module's docstring for the
+    full design. Genuinely executes `run_full_pipeline` (at the single call site
+    `_execute_run_full_pipeline`) for a schema-valid submission, and renders the real
+    result via `web/templates/run_result.html`. A malformed submission is rejected with
+    HTTP 422 before `run_full_pipeline` is ever called -- either by FastAPI's own
+    automatic `Form(...)` validation (missing `mandate_id`/`config_version`), or by
+    `_resolve_run_submission_request`'s own manual `RunSubmissionRequest` validation
+    (caught here as `RunSubmissionFormError`).
+    """
+    uploaded_csv_text: str | None = None
+    if csv_file is not None and csv_file.filename:
+        raw_bytes = await csv_file.read()
+        if raw_bytes:
+            try:
+                uploaded_csv_text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                return JSONResponse(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    content={
+                        "detail": [
+                            {
+                                "loc": ["body", "csv_file"],
+                                "msg": "uploaded file is not valid UTF-8 text",
+                                "type": "value_error",
+                            }
+                        ]
+                    },
+                )
+
+    try:
+        submission = _resolve_run_submission_request(
+            fixture_id=fixture_id,
+            csv_text=csv_text,
+            uploaded_csv_text=uploaded_csv_text,
+            mandate_id=mandate_id,
+            as_of_raw=as_of,
+            config_version=config_version,
+        )
+    except RunSubmissionFormError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, content={"detail": exc.errors}
+        )
+
+    accepted_submissions.append(submission)
+
+    full_run_result = _execute_run_full_pipeline(submission)
+    record = build_run_record(full_run_result, full_run_result.execution_id)
+    _run_records[full_run_result.execution_id] = record
+
+    return templates.TemplateResponse(request, "run_result.html", {"record": record})
+
+
+@app.get("/runs/{execution_id}")
+def get_run_result(request: Request, execution_id: str) -> Any:
+    """`GET /runs/{execution_id}` -- BUILD_BACKLOG.md ticket 6.3, "Cached run result view"
+    (TECH_SPEC.md §10's own API surface table, read directly this session).
+
+    Looks `execution_id` up in `_run_records` (this module's own
+    ephemeral, in-process store -- see this module's docstring) and
+    renders the identical `run_result.html` template `POST /runs`
+    itself renders. An unknown `execution_id` -- never seen by this
+    process, or from a previous process that has since restarted --
+    raises `fastapi.HTTPException(404)`, never a crash or a fabricated
+    result.
+    """
+    record = _run_records.get(execution_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"no run found for execution_id={execution_id!r}",
+        )
+    return templates.TemplateResponse(request, "run_result.html", {"record": record})
