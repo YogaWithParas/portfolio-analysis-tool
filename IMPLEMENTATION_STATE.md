@@ -11,12 +11,12 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 ```
 ACTIVE_TICKET:              6.3
 STATUS:                     PENDING
-BASELINE_COMMIT:            (see LAST_COMMIT)
+BASELINE_COMMIT:            21ac242
 REVIEW_CYCLE:               0
 LAST_DETERMINISTIC_RESULT:  PASS — `.venv/Scripts/python.exe -m pytest -q` (exit 0, 748 passed — 734 pre-existing + 14 new); `.venv/Scripts/python.exe -m ruff check portfolio_decision_engine` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy --no-incremental portfolio_decision_engine` ("Success: no issues found in 80 source files"). Run by the coordinator independently.
 LAST_REVIEW_RESULT:         PASS, no blocking findings. Fresh, blind `ticket-reviewer` independently confirmed: all three real fixtures on disk (`sample-bad-input`/`sample-balanced`/`sample-broken-data`) and the one real mandate id (`balanced-mandate-v1`) are genuinely discovered from disk/config (not hardcoded/faked), rendered as selectable options; a CSV upload/paste mechanism is present; no JavaScript; `POST /runs`'s ticket-6.1 stub body/`accepted_submissions` confirmed byte-identical to baseline; `domain`/`pipeline`/`adapters`/`api/schemas.py`/`pyproject.toml` confirmed unchanged; every quoted/attributed citation to MVP_SPEC.md §4/§6 and BUILD_BACKLOG.md's AC text independently verified accurate (no fabrication) — a second consecutive clean citation ticket after 6.1. One non-blocking note: `start_run.html`'s `<form>` lacks `enctype="multipart/form-data"` despite having a `type="file"` input, so the uploaded file's bytes would not actually reach the server if submitted today — explicitly disclaimed as out of this ticket's scope (element presence only; ticket 6.3 owns real wiring) but flagged forward for ticket 6.3 to fix when the upload path is actually wired.
 LAST_PASSED_TICKET:         6.2
-LAST_COMMIT:                (pending commit below)
+LAST_COMMIT:                21ac242
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
