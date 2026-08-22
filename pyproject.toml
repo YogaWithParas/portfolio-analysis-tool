@@ -108,3 +108,30 @@ ignore_missing_imports = true
 warn_unused_configs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
+# BUILD_BACKLOG.md ticket 5.2: `fixtures/sample-broken-data/generate_prices.py`
+# is a standalone, one-time, documented fixture-generation script -- like
+# `fixtures/sample-balanced/generate_prices.py` (ticket 2.2) before it, "NOT
+# imported or executed by FixtureProvider ... or by any test at run time"
+# (see that script's own module docstring). Two same-named, sibling
+# `generate_prices.py` files under `fixtures/` (neither directory a valid
+# Python package -- both names contain a hyphen) make mypy's bare
+# `files = ["portfolio_decision_engine"]` recursive scan raise "Duplicate
+# module named generate_prices" the moment a second such script exists --
+# an unavoidable consequence of `fixtures/`'s own directory-per-scenario
+# layout (TECH_SPEC.md §3.1), not a defect in either script. Excluded here,
+# by exact path, rather than papering over it with `--exclude` at the
+# command line (which every future invocation would need to remember) or
+# adding a hyphenated-directory `__init__.py` (mypy itself rejects that:
+# "contains __init__.py but is not a valid Python package name" -- this
+# codebase's build harness has no file-deletion tool available to it, so an
+# empty, functionally inert `__init__.py` was left behind at exactly this
+# path during ticket 5.2's own investigation of that dead end; it is
+# harmless (a hyphenated directory name can never be a real importable
+# Python package regardless of `__init__.py`'s presence) but must be
+# excluded here too, for the same "invalid package name" reason). Excludes
+# ONLY these two non-runtime files -- every real `domain/`/`pipeline/`/
+# `adapters/`/`api/` module, and every test, remains fully type-checked.
+exclude = [
+    "^portfolio_decision_engine/fixtures/sample-broken-data/generate_prices\\.py$",
+    "^portfolio_decision_engine/fixtures/sample-broken-data/__init__\\.py$",
+]
