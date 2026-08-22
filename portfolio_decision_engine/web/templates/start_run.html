@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Portfolio Decision Engine — Start a run</title>
+</head>
+<body>
+  <h1>Start a run</h1>
+  <p>
+    Choose one of the three stored demonstration portfolios, or upload/paste
+    your own portfolio as CSV. Choose a mandate. Optionally set an as-of
+    date. Submit.
+  </p>
+
+  <form action="/runs" method="post">
+
+    <fieldset>
+      <legend>Portfolio source — fixture</legend>
+      {% for fixture in fixtures %}
+      <div>
+        <label>
+          <input type="radio" name="fixture_id" value="{{ fixture.id }}"
+            {% if loop.first %}checked{% endif %}>
+          <code>{{ fixture.id }}</code> — {{ fixture.label }}
+        </label>
+      </div>
+      {% endfor %}
+    </fieldset>
+
+    <fieldset>
+      <legend>Portfolio source — upload your own</legend>
+      <p>
+        <label for="csv_file">Upload a CSV file:</label>
+        <input type="file" id="csv_file" name="csv_file" accept=".csv,text/csv">
+      </p>
+      <p>
+        <label for="csv_text">...or paste CSV content directly:</label><br>
+        <textarea id="csv_text" name="csv_text" rows="6" cols="60"
+          placeholder="ticker,weight&#10;AAA,0.5&#10;BBB,0.5"></textarea>
+      </p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Mandate</legend>
+      <label for="mandate_id">Mandate:</label>
+      <select id="mandate_id" name="mandate_id">
+        {% for mandate_id in mandate_ids %}
+        <option value="{{ mandate_id }}">{{ mandate_id }}</option>
+        {% endfor %}
+      </select>
+    </fieldset>
+
+    <fieldset>
+      <legend>Optional</legend>
+      <label for="as_of">As-of date:</label>
+      <input type="date" id="as_of" name="as_of">
+      <br>
+      <label for="config_version">Config version:</label>
+      <input type="text" id="config_version" name="config_version" value="v1">
+    </fieldset>
+
+    <p>
+      <button type="submit">Run</button>
+    </p>
+
+  </form>
+</body>
+</html>
