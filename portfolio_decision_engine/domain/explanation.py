@@ -42,10 +42,14 @@ that a fired rule's rendered `Statement` is tagged with that same rule's
 own `template_id`, catching a copy-paste/wiring mistake between a rule's
 declared identity and what it actually renders.
 
-`result_digest` computation, `RunRecord` finalisation (tickets 4.4c/4.5),
-`AssumptionsAndLimitations` assembly from config (ticket 4.11), and the
-`(A+)` mandate-cost sentence (out of MVP A) remain explicitly out of this
-module's scope, unchanged from ticket 4.3.
+`result_digest` computation and `RunRecord` finalisation (tickets
+4.4c/4.5), and the `(A+)` mandate-cost sentence (out of MVP A) remain
+explicitly out of this module's scope, unchanged from ticket 4.3.
+
+`AssumptionsAndLimitations` (BUILD_BACKLOG.md ticket 4.11) is built
+below, in this module, as a second STAGE 8 OUTPUT alongside
+`Explanation` — see that section's own docstring for its scope and the
+scope decision it documents explicitly.
 """
 
 from __future__ import annotations
@@ -61,7 +65,10 @@ from portfolio_decision_engine.domain.analytics import (
     PortfolioVolatility,
 )
 from portfolio_decision_engine.domain.comparison import ComparisonResult
-from portfolio_decision_engine.domain.mandate import ComplianceReport, RuleStatus
+from portfolio_decision_engine.domain.conventions import REGISTER as CONVENTIONS_REGISTER
+from portfolio_decision_engine.domain.conventions import Convention
+from portfolio_decision_engine.domain.mandate import ComplianceReport, MandateSpec, RuleStatus
+from portfolio_decision_engine.domain.quality import QualityThresholds
 
 TEMPLATE_CURRENT_METRICS = "current_portfolio_metrics"
 TEMPLATE_CURRENT_COMPLIANCE_CLEAN = "current_portfolio_compliant"
@@ -530,3 +537,187 @@ def build_explanation(
             "(TECH_SPEC.md §4 STAGE 8 FAILURE CONDITION)"
         )
     return Explanation(statements=statements)
+
+
+# =============================================================================
+# BUILD_BACKLOG.md ticket 4.11 — AssumptionsAndLimitations, assembled from config
+# =============================================================================
+#
+# TECH_SPEC.md §4 STAGE 8 OUTPUT names `AssumptionsAndLimitations` alongside
+# `Explanation`. §8's own framing: "YAML, versioned, and doubling as the
+# assumptions register -- the values the methodology page discloses are
+# read from the same files the code uses, so they cannot drift apart."
+# Acceptance criterion (verbatim): "Every disclosed value is read from the
+# same file the code reads."
+#
+# --- Scope decision, stated explicitly (as this session's other judgment-
+#     call tickets, 4.7/4.9/4.10, have done) --------------------------------
+#
+# §8's own intended config/ layout names THREE files: conventions.yaml,
+# thresholds.yaml, mandates.yaml. As of this ticket, only ONE of those
+# exists and is actually read by the running code:
+# `config/mandates.yaml`, via `adapters/mandates.py`'s `load_mandate` (ticket
+# 3.2) -- `RunContext.mandate` (`pipeline/context.py`) is a `MandateSpec`
+# genuinely parsed from that file for every real run.
+# `config/conventions.yaml` and `config/thresholds.yaml` do NOT exist.
+# `domain/conventions.py`'s `Convention` register (ticket 1.1) and
+# `domain/quality.py`'s `QualityThresholds` (tickets 2.5/2.7/2.8/2.9) are
+# both named Python dataclass instances, not YAML-loaded -- both modules'
+# own docstrings already document this as a deliberate, standing deferral,
+# not an oversight this ticket introduces.
+#
+# Building `config/conventions.yaml` and `config/thresholds.yaml` from
+# scratch AND refactoring `domain/conventions.py` (which carries its own
+# dedicated AST-based "no annualisation literal elsewhere" enforcement
+# test, `tests/test_conventions.py`) and `domain/quality.py` (its
+# `QualityThresholds` took multiple review cycles across tickets
+# 2.5/2.7/2.8/2.9) to load their defaults from new YAML files is a large,
+# risky undertaking against already-passed, heavily-reviewed, sensitive
+# modules -- it does not fit this ticket's "S" effort sizing, and TECH_SPEC
+# and BUILD_BACKLOG give no indication ticket 4.11 was meant to also be
+# ticket "rebuild 1.1 and 2.5/2.7/2.8/2.9's config plumbing".
+#
+# The scope chosen here is therefore the NARROW, low-risk reading of the
+# acceptance criterion: `AssumptionsAndLimitations` discloses every value
+# by DIRECT REFERENCE to its one true, single source in the running code,
+# for EVERY category --
+#
+#   - mandate rules: `MandateSpec`, genuinely sourced from
+#     `config/mandates.yaml` (the AC's "file" claim is literal here) --
+#     carried through by reference (the exact object `RunContext.mandate`
+#     already is for this run), never re-typed or copied;
+#   - conventions: the exact `Convention` instances from
+#     `domain/conventions.py`'s `REGISTER` -- the SAME objects (by Python
+#     object identity, not copied text) every analytics/optimizer/
+#     comparison module in this codebase already imports and references.
+#     Not yet YAML-sourced, but non-drifting today by direct object
+#     reference -- a change to any `Convention.value`/`.definition` in
+#     `domain/conventions.py` is automatically reflected here, because
+#     this is the identical object, not a second, independently
+#     re-stated copy;
+#   - data-quality thresholds: the exact `QualityThresholds` instance
+#     STAGE 2 VALIDATE evaluated this run's checks against -- passed
+#     through by reference, not re-extracted into a fresh, potentially
+#     stale copy.
+#
+# `AssumptionsAndLimitations.limitations` states this honestly and
+# specifically -- following this project's established "honest absence"
+# precedent (tickets 4.4c/4.5): conventions/thresholds are non-drifting
+# by direct object reference TODAY, not yet by file-based YAML config,
+# and that gap is pre-existing, out of this ticket's scope, and disclosed
+# here rather than silently papered over.
+#
+# `TransformThresholds`/`AnalyzeThresholds`/`OptimizeThresholds`
+# (`pipeline/stages.py`) are deliberately NOT included: they are
+# pipeline-orchestration-level stage thresholds, not named in TECH_SPEC
+# §8's conventions.yaml/thresholds.yaml description, and including them
+# would require this domain-layer module to import pipeline-layer types
+# -- an architectural layering inversion this ticket does not introduce.
+# "Rounding precision" (named in §8's conventions.yaml description) is
+# likewise not yet a named `Convention` object anywhere in this codebase
+# (only a private module constant inside `pipeline/identity.py`) and is
+# named in `limitations` rather than reached for across that same
+# layering boundary.
+
+
+DEFAULT_ASSUMPTIONS_AND_LIMITATIONS_NOTES: tuple[str, ...] = (
+    "Conventions (expected-return basis, volatility basis, covariance "
+    "estimator, the annualisation factor, price-adjustment basis) are "
+    "defined once in domain/conventions.py as named Python objects and "
+    "referenced by identity everywhere they are used. They are disclosed "
+    "here by direct reference to those same objects, not by a "
+    "separately-maintained copy -- but config/conventions.yaml (the file "
+    "TECH_SPEC.md §8 names as their eventual home) does not exist yet, so "
+    "this category is non-drifting by object identity today, not yet by "
+    "file-based config.",
+    "Data-quality and coverage thresholds (gap/stale-run limits, missing-"
+    "observation tolerances, outlier sigma, coverage ratios, minimum "
+    "observation counts) are defined once in domain/quality.py's "
+    "QualityThresholds as a named Python dataclass with documented "
+    "defaults. Disclosed here by direct reference to the exact "
+    "QualityThresholds instance this run evaluated its checks against -- "
+    "but config/thresholds.yaml (TECH_SPEC.md §8's eventual home for "
+    "these) does not exist yet, so this category is likewise "
+    "non-drifting by object identity today, not yet by file-based config.",
+    "Mandate rules ARE loaded from a real, committed file, "
+    "config/mandates.yaml, via adapters/mandates.py's load_mandate -- the "
+    "one category below where 'read from the same file the code reads' "
+    "is literal, not merely by object identity.",
+    "Rounding precision for the canonical result digest is a private "
+    "constant inside pipeline/identity.py, not yet a named convention or "
+    "config value, and is not disclosed here.",
+)
+
+
+@dataclass(frozen=True)
+class AssumptionsAndLimitations:
+    """STAGE 8 EXPLAIN's second output -- TECH_SPEC.md §4 STAGE 8 OUTPUT / §8.
+
+    See this module's ticket-4.11 design notes (immediately above) for the
+    full scope reasoning. Every field is the actual object or value this
+    run used -- never a re-typed copy, never a second, independently
+    maintained disclosure string -- so nothing here can silently drift
+    from what the code actually computed with.
+
+    - `conventions`: the `Convention` instances disclosed for this run --
+      by identity, the same objects `domain/conventions.py`'s `REGISTER`
+      holds (defaults to the full register; see
+      `assemble_assumptions_and_limitations`).
+    - `risk_free_rate`: the exact risk-free rate value this run's own
+      Sharpe-ratio computation used -- a run-time input, never a
+      re-derived or hardcoded constant.
+    - `quality_thresholds`: the exact `QualityThresholds` instance STAGE 2
+      VALIDATE evaluated this run's data-quality checks against.
+    - `mandate`: the exact `MandateSpec` this run's `CHECK_MANDATE`/
+      `OPTIMIZE` stages used -- genuinely loaded from
+      `config/mandates.yaml` (see `adapters/mandates.py`'s `load_mandate`).
+    - `mandate_rule_digest`: the same digest `CHECK_MANDATE` (STAGE 5)
+      already computed and logged (`ComplianceReport.rule_digest`) --
+      reused here, never independently recomputed.
+    - `limitations`: plain-English, honest statements about which
+      categories above are not (yet) sourced from a config file -- see
+      this module's design notes.
+    """
+
+    conventions: tuple[Convention, ...]
+    risk_free_rate: float
+    quality_thresholds: QualityThresholds
+    mandate: MandateSpec
+    mandate_rule_digest: str
+    limitations: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not self.conventions:
+            raise ValueError("AssumptionsAndLimitations.conventions must not be empty")
+        if not self.mandate_rule_digest.strip():
+            raise ValueError("AssumptionsAndLimitations.mandate_rule_digest must be non-empty")
+        if not self.limitations:
+            raise ValueError("AssumptionsAndLimitations.limitations must not be empty")
+
+
+def assemble_assumptions_and_limitations(
+    *,
+    risk_free_rate: float,
+    quality_thresholds: QualityThresholds,
+    mandate: MandateSpec,
+    mandate_rule_digest: str,
+    conventions: tuple[Convention, ...] = CONVENTIONS_REGISTER,
+    limitations: tuple[str, ...] = DEFAULT_ASSUMPTIONS_AND_LIMITATIONS_NOTES,
+) -> AssumptionsAndLimitations:
+    """Assemble `AssumptionsAndLimitations` by direct reference to this run's own objects.
+
+    TECH_SPEC.md §4 STAGE 8 PROCESS: "assemble assumptions and limitations
+    from config." Does no I/O and no re-derivation of its own -- every
+    argument is passed straight through onto the returned
+    `AssumptionsAndLimitations`, by reference, exactly as given. See this
+    module's ticket-4.11 design notes for why this is the correct reading
+    of "from config" today, and what remains an honestly-disclosed gap.
+    """
+    return AssumptionsAndLimitations(
+        conventions=conventions,
+        risk_free_rate=risk_free_rate,
+        quality_thresholds=quality_thresholds,
+        mandate=mandate,
+        mandate_rule_digest=mandate_rule_digest,
+        limitations=limitations,
+    )

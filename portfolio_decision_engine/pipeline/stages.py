@@ -174,9 +174,11 @@ from portfolio_decision_engine.domain.comparison import (
     compare_portfolios,
 )
 from portfolio_decision_engine.domain.explanation import (
+    AssumptionsAndLimitations,
     Explanation,
     ExplanationInputError,
     Statement,
+    assemble_assumptions_and_limitations,
     build_current_portfolio_explanation,
     build_explanation,
     build_proposed_portfolio_explanation,
@@ -417,6 +419,7 @@ class RunArtifacts:
     proposed_compliance_within_tolerance: bool = False
 
     explanation: Explanation | None = None
+    assumptions_and_limitations: AssumptionsAndLimitations | None = None
 
     # Every stage's own StageResult, appended by build_stage_sequence's
     # generic wrapper as each stage completes — see this module's
@@ -989,8 +992,21 @@ def _stage_compare(
 # =============================================================================
 
 
-def _stage_explain(context: RunContext, artifacts: RunArtifacts) -> StageResult:
-    """Assemble the deterministic explanation from every upstream artifact. See module docstring."""
+def _stage_explain(
+    context: RunContext,
+    artifacts: RunArtifacts,
+    quality_thresholds: QualityThresholds | None = None,
+) -> StageResult:
+    """Assemble the deterministic explanation from every upstream artifact. See module docstring.
+
+    `quality_thresholds`, when omitted, defaults to `QualityThresholds()`'s
+    documented defaults — an additive, optional parameter so every
+    existing direct call site (this module's own tests) keeps working
+    unchanged. `build_stage_sequence` always passes the exact resolved
+    instance STAGE 2 VALIDATE actually evaluated this run's checks
+    against, so `AssumptionsAndLimitations.quality_thresholds`
+    (ticket 4.11) never silently disagrees with what VALIDATE itself used.
+    """
     if artifacts.current_concentration is None or artifacts.compliance_report is None:
         return StageResult.fail(
             StageName.EXPLAIN,
@@ -1029,6 +1045,20 @@ def _stage_explain(context: RunContext, artifacts: RunArtifacts) -> StageResult:
         return StageResult.fail(StageName.EXPLAIN, f"zero statements produced: {exc}")
 
     artifacts.explanation = explanation
+
+    # BUILD_BACKLOG.md ticket 4.11 — assemble AssumptionsAndLimitations,
+    # STAGE 8's second OUTPUT. Every value below is the actual object this
+    # run used, passed by reference — see domain/explanation.py's own
+    # ticket-4.11 design notes.
+    resolved_quality_thresholds = (
+        quality_thresholds if quality_thresholds is not None else QualityThresholds()
+    )
+    artifacts.assumptions_and_limitations = assemble_assumptions_and_limitations(
+        risk_free_rate=artifacts.current_sharpe.risk_free_rate,
+        quality_thresholds=resolved_quality_thresholds,
+        mandate=context.mandate,
+        mandate_rule_digest=artifacts.compliance_report.rule_digest,
+    )
 
     return StageResult.passed(
         StageName.EXPLAIN,
@@ -1152,7 +1182,10 @@ def build_stage_sequence(
             ),
         ),
         _record(StageName.COMPARE, lambda ctx: _stage_compare(ctx, artifacts, risk_free_rate)),
-        _record(StageName.EXPLAIN, lambda ctx: _stage_explain(ctx, artifacts)),
+        _record(
+            StageName.EXPLAIN,
+            lambda ctx: _stage_explain(ctx, artifacts, resolved_quality),
+        ),
     )
     return StageAssembly(stages=stages, artifacts=artifacts, execution_id=resolved_execution_id)
 

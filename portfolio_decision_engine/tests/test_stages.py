@@ -1224,6 +1224,96 @@ def test_explain_reports_current_portfolio_only_when_optimize_never_ran() -> Non
 
 
 # =============================================================================
+# STAGE 8 EXPLAIN -- BUILD_BACKLOG.md ticket 4.11, AssumptionsAndLimitations
+# =============================================================================
+
+
+def test_explain_populates_assumptions_and_limitations_from_this_run_own_objects() -> None:
+    """`AssumptionsAndLimitations` is assembled by reference to THIS run's own context/artifacts
+    -- `mandate` is `context.mandate` itself (not a copy), and `mandate_rule_digest` is the
+    same digest STAGE 5 CHECK_MANDATE already computed, reused rather than recomputed."""
+    context, artifacts = _compared_artifacts()
+
+    result = stages_module._stage_explain(context, artifacts)
+
+    assert result.status is StageStatus.PASS
+    assert artifacts.assumptions_and_limitations is not None
+    disclosure = artifacts.assumptions_and_limitations
+    assert disclosure.mandate is context.mandate
+    assert artifacts.compliance_report is not None
+    assert disclosure.mandate_rule_digest == artifacts.compliance_report.rule_digest
+    assert artifacts.current_sharpe is not None
+    assert disclosure.risk_free_rate == artifacts.current_sharpe.risk_free_rate
+
+
+def test_explain_discloses_the_exact_quality_thresholds_instance_passed_in_by_identity() -> None:
+    """Two distinct `QualityThresholds` instances produce two distinct disclosed objects --
+    proof `_stage_explain` reads whatever instance it was given, not a fresh hardcoded default."""
+    context, artifacts = _compared_artifacts()
+    strict_thresholds = QualityThresholds(fail_coverage_ratio=0.81, warn_coverage_ratio=0.91)
+
+    result = stages_module._stage_explain(context, artifacts, strict_thresholds)
+
+    assert result.status is StageStatus.PASS
+    assert artifacts.assumptions_and_limitations is not None
+    assert artifacts.assumptions_and_limitations.quality_thresholds is strict_thresholds
+    assert artifacts.assumptions_and_limitations.quality_thresholds.fail_coverage_ratio == 0.81
+
+
+def test_explain_defaults_quality_thresholds_disclosure_when_none_is_given() -> None:
+    """Omitting `quality_thresholds` (existing call sites, unmodified) still populates
+    disclosure, using `QualityThresholds()`'s own documented defaults."""
+    context, artifacts = _compared_artifacts()
+
+    result = stages_module._stage_explain(context, artifacts)
+
+    assert result.status is StageStatus.PASS
+    assert artifacts.assumptions_and_limitations is not None
+    assert (
+        artifacts.assumptions_and_limitations.quality_thresholds.fail_coverage_ratio
+        == QualityThresholds().fail_coverage_ratio
+    )
+
+
+def test_explain_does_not_populate_assumptions_and_limitations_when_it_fails() -> None:
+    context = _context()
+    artifacts = RunArtifacts()
+
+    result = stages_module._stage_explain(context, artifacts)
+
+    assert result.status is StageStatus.FAIL
+    assert artifacts.assumptions_and_limitations is None
+
+
+def test_build_stage_sequence_wires_resolved_quality_thresholds_into_disclosure_by_identity() -> (
+    None
+):
+    """`build_stage_sequence`'s own EXPLAIN closure passes the SAME resolved `QualityThresholds`
+    instance STAGE 2 VALIDATE evaluated this run's checks against -- not a second, freshly
+    constructed one -- so disclosure can never silently disagree with what VALIDATE used."""
+    custom_thresholds = QualityThresholds(fail_coverage_ratio=0.5, warn_coverage_ratio=0.6)
+    tickers = ("SYNA", "SYNB", "SYNC", "SYND", "SYNE", "SYNF", "SYNG", "SYNH", "SYNI")
+    csv_rows = [f"{ticker},{1.0 / len(tickers):.6f}" for ticker in tickers]
+    csv_text = "ticker,weight\n" + "\n".join(csv_rows) + "\n"
+
+    result = run_full_pipeline(
+        csv_text=csv_text,
+        mandate_id="balanced-mandate-v1",
+        as_of=date(2022, 12, 30),
+        lookback=timedelta(days=365 * 3),
+        config_version="v1",
+        code_version="abc1234",
+        seed=1,
+        provider=FixtureProvider(),
+        risk_free_rate=0.02,
+        quality_thresholds=custom_thresholds,
+    )
+
+    assert result.artifacts.assumptions_and_limitations is not None
+    assert result.artifacts.assumptions_and_limitations.quality_thresholds is custom_thresholds
+
+
+# =============================================================================
 # build_stage_sequence -- two calls never share state
 # =============================================================================
 
@@ -1361,6 +1451,17 @@ def test_run_full_pipeline_end_to_end_happy_path_against_the_real_fixture_panel(
     # A real, non-empty explanation was produced.
     assert result.artifacts.explanation is not None
     assert len(result.artifacts.explanation.statements) >= 2
+
+    # BUILD_BACKLOG.md ticket 4.11 -- AssumptionsAndLimitations discloses
+    # the real balanced-mandate-v1 rules, genuinely read from the
+    # committed config/mandates.yaml (TECH_SPEC.md §3.3's own worked
+    # example: a 25% per-position ceiling, a 0% floor).
+    assert result.artifacts.assumptions_and_limitations is not None
+    disclosed_mandate = result.artifacts.assumptions_and_limitations.mandate
+    assert disclosed_mandate.mandate_id == "balanced-mandate-v1"
+    assert disclosed_mandate is result.context.mandate
+    max_position_rule = next(r for r in disclosed_mandate.rules if r.id == "MAX_POSITION")
+    assert max_position_rule.limit == 0.25
 
     # This round's F1 -- EXPLAIN must never contradict COMPARE's own
     # accepted verdict for the same run. The real fixture's proposed
