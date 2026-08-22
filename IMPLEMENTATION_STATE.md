@@ -11,12 +11,12 @@ Operational state only. Product decisions live in `MVP_SPEC.md`, `TECH_SPEC.md`,
 ```
 ACTIVE_TICKET:              6.5
 STATUS:                     PENDING
-BASELINE_COMMIT:            (see LAST_COMMIT)
+BASELINE_COMMIT:            3e419ef
 REVIEW_CYCLE:               0
 LAST_DETERMINISTIC_RESULT:  PASS — `.venv/Scripts/python.exe -m pytest -q` (exit 0, 766 passed — 761 pre-existing + 5 new); `.venv/Scripts/python.exe -m ruff check portfolio_decision_engine` ("All checks passed!"); `.venv/Scripts/python.exe -m mypy --no-incremental portfolio_decision_engine` ("Success: no issues found in 84 source files"). Run by the coordinator independently.
 LAST_REVIEW_RESULT:         PASS, no blocking findings. Fresh, blind `ticket-reviewer` independently confirmed: `_run_strip.html`'s eight chips and status-symbol vocabulary (✓/⚠/✗/·) and both summary-line shapes (completed vs halted) match MVP_SPEC.md §3.1's own two literal worked examples exactly; `result_digest` is never rendered as a placeholder when absent (segment omitted, verified against all four scenarios); the "happy" scenario is genuinely built via a real `run_full_pipeline` call against a hand-crafted synthetic panel and a test-local (never committed) mandate, independently confirmed all-PASS/zero-WARN against the real `RunRecord` before any HTML assertion; warn/VALIDATE-halt/INGEST-halt scenarios reuse each fixture's own already-reviewed `as_of`/`lookback` literals, cross-checked byte-for-byte; `run_result.html` now shows the eight stage statuses in exactly one place (old ad hoc rendering fully removed); the three updated assertions in `test_post_and_get_runs_execution.py`/`test_api_boundary.py` are legitimate adaptations (same underlying claim still proven, not weakened); `api/app.py`/`api/schemas.py`/`domain`/`pipeline`/`adapters`/`pyproject.toml`/`config/mandates.yaml` confirmed unchanged; every citation to MVP_SPEC.md §3.1/TECH_SPEC.md §6.3/§6.6 independently re-verified verbatim — fourth consecutive clean-citation ticket (6.1/6.2/6.3/6.4). Non-blocking note: the observation-count proxy (largest single ticker's own count, since no field records one aligned-window count) is an honestly-disclosed judgment call, flagged forward for ticket 6.5's provenance ribbon to potentially do better.
 LAST_PASSED_TICKET:         6.4
-LAST_COMMIT:                (pending commit below)
+LAST_COMMIT:                3e419ef
 ESCALATION:                 none
 APPLICATION_READY:          NO
 ```
