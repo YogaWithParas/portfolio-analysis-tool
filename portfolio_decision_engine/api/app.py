@@ -166,6 +166,59 @@ apart. TECH_SPEC.md §1.1's zero-JavaScript constraint rules out an
 interactive/collapsible JSON viewer before Application Ready; the
 honest, zero-JS-consistent choice is showing the reader the exact
 document they would also download, pretty-printed for readability.
+
+--- Ticket 6.9 (`GET /methodology`) -----------------------------------------
+
+TECH_SPEC.md §10's own API surface table (read directly this session)
+names `GET /methodology` — "Methodology and limitations" — as a Scope A
+route. MVP_SPEC.md §4 screen S4 (read directly this session), "Static
+content; seeded from V1's `EFFICIENT_FRONTIER_EXPLAINED.md`, corrected,"
+listing its required elements as conventions, estimators, the optimizer,
+the cost model and the limitations register. BUILD_BACKLOG.md ticket
+6.9's own acceptance criterion adds two more elements by name: the
+identity model (TECH_SPEC.md §6) and the coverage-threshold policy
+(TECH_SPEC.md §4 STAGE 2 VALIDATE).
+
+`methodology_page`, below, is a static page requiring no run context —
+unlike every other route in this module, it never calls
+`run_full_pipeline`. TECH_SPEC.md §8 (read directly this session)
+requires the values this page discloses to be read from the same source
+the code itself uses, "so they cannot drift apart." This route therefore
+threads four real, already-reviewed objects into the template context,
+by reference, rather than re-stating any of their values as page prose:
+
+  - `domain/conventions.py`'s `REGISTER` — the actual, importable
+    `Convention` tuple every other module in this codebase references by
+    identity (ticket 1.1).
+  - `domain/quality.py`'s `QualityThresholds()` — the actual dataclass
+    default instance STAGE 2 VALIDATE evaluates every run's data-quality
+    checks against when no other instance is supplied (ticket 2.5/2.7/2.8).
+  - `_DEFAULT_RISK_FREE_RATE` (this module's own already-established
+    constant, immediately above, threaded into every real
+    `run_full_pipeline` call this module makes) — so the disclosed
+    risk-free rate is the exact same literal every real run actually
+    uses, not a second, independently-typed figure.
+  - `domain/explanation.py`'s `DEFAULT_ASSUMPTIONS_AND_LIMITATIONS_NOTES`
+    — ticket 4.11's own already-reviewed, already-honest limitations
+    prose (the same notes `assemble_assumptions_and_limitations` attaches
+    to a real run's `AssumptionsAndLimitations`), reused verbatim rather
+    than re-derived.
+
+`domain/explanation.py`'s `AssumptionsAndLimitations` dataclass itself
+(the *object*, not its `DEFAULT_ASSUMPTIONS_AND_LIMITATIONS_NOTES`
+constant) is deliberately NOT constructed here: every other field on that
+type (`mandate`, `mandate_rule_digest`) is inherently per-run — there is
+no run on this page to read them from, and inventing a placeholder
+`MandateSpec` purely to satisfy that constructor would itself be exactly
+the kind of fabricated-for-display value this project's "fail loudly,
+never degrade silently into plausible wrong output" principle (TECH_SPEC.md
+§9) warns against. `web/templates/methodology.html` instead documents the
+conventions/thresholds/risk-free-rate/limitations categories directly
+from the four objects above, plus static prose (grounded in this
+session's own direct reading of `domain/optimizer.py`, `pipeline/identity.py`
+and TECH_SPEC.md §§5-6) for the optimizer, the cost model and the
+identity model — categories with no single existing runtime object to
+thread through unmodified.
 """
 
 from __future__ import annotations
@@ -185,8 +238,13 @@ from portfolio_decision_engine.adapters.fixtures import FixtureProvider
 from portfolio_decision_engine.adapters.mandates import DEFAULT_MANDATES_CONFIG_PATH
 from portfolio_decision_engine.adapters.market_data import YFinanceProvider
 from portfolio_decision_engine.api.schemas import RunSubmissionRequest
+from portfolio_decision_engine.domain.conventions import REGISTER as CONVENTIONS_REGISTER
+from portfolio_decision_engine.domain.explanation import (
+    DEFAULT_ASSUMPTIONS_AND_LIMITATIONS_NOTES,
+)
 from portfolio_decision_engine.domain.market_data import PriceProvider
 from portfolio_decision_engine.domain.optimizer import Objective
+from portfolio_decision_engine.domain.quality import QualityThresholds
 from portfolio_decision_engine.pipeline.context import (
     RunRecord,
     build_run_record,
@@ -622,4 +680,28 @@ def get_run_record(execution_id: str) -> Response:
         content=body,
         media_type="application/json",
         headers={"Content-Disposition": f'attachment; filename="run-record-{execution_id}.json"'},
+    )
+
+
+@app.get("/methodology")
+def methodology_page(request: Request) -> Any:
+    """`GET /methodology` -- MVP_SPEC.md §4 screen S4, "Methodology" (BUILD_BACKLOG.md
+    ticket 6.9). Acceptance criterion, verbatim: "No claim contradicted by the
+    implementation."
+
+    See this module's docstring, "Ticket 6.9", for the full design and for why each
+    context value below is threaded through by reference to a real, already-reviewed
+    object rather than re-typed as page prose. Static content -- no `run_full_pipeline`
+    call, no fixture, no mandate selection; unlike every other route in this module,
+    this page's content does not depend on any particular execution.
+    """
+    return templates.TemplateResponse(
+        request,
+        "methodology.html",
+        {
+            "conventions": CONVENTIONS_REGISTER,
+            "quality_thresholds": QualityThresholds(),
+            "risk_free_rate": _DEFAULT_RISK_FREE_RATE,
+            "limitations": DEFAULT_ASSUMPTIONS_AND_LIMITATIONS_NOTES,
+        },
     )

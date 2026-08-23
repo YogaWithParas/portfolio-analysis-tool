@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Portfolio Decision Engine — Methodology</title>
+</head>
+<body>
+<!--
+  BUILD_BACKLOG.md ticket 6.9 -- the methodology page.
+
+  MVP_SPEC.md §4 screen S4 (read directly this session): "Conventions,
+  estimators, the optimizer, the cost model, and the limitations
+  register. Static content; seeded from V1's
+  `EFFICIENT_FRONTIER_EXPLAINED.md`, corrected." This ticket's own
+  acceptance criterion adds two more required elements by name: the
+  identity model (TECH_SPEC.md §6) and the coverage-threshold policy
+  (TECH_SPEC.md §4 STAGE 2 VALIDATE).
+
+  Acceptance criterion, verbatim: "No claim contradicted by the
+  implementation." Every threshold and convention value rendered below
+  is read live from a real, already-reviewed object (`conventions`,
+  `quality_thresholds`, `risk_free_rate`, `limitations` -- see
+  `api/app.py`'s `methodology_page`), never re-typed as page prose, so
+  this page cannot drift from what the code actually does.
+
+  --- What this page corrects from V1's own methodology explainer -------
+
+  `research/EFFICIENT_FRONTIER_EXPLAINED.md` (V1's methodology write-up,
+  read directly this session) described V1's actual frontier method as
+  10,000 random weight draws, plotted a Sharpe ratio computed from a
+  single unnamed "Portfolio Return" without stating which basis it used,
+  and stated a risk-free rate of "~3%". `research/V1_AUDIT.md` (read
+  directly this session, §2.1) independently measured that V1's random
+  sampling left 4.7% of Sharpe on the table against a true SLSQP optimum,
+  and that mixing an arithmetic-basis frontier against a CAGR-basis
+  portfolio marker displaced the marker by 78% of the plotted y-range.
+  Every one of those defects is corrected in the sections below: the
+  optimizer is described as it is actually built (SLSQP, no random
+  sampling), the expected-return convention is named explicitly
+  (`RET_ARITH_ANN`, and only that convention, everywhere on the
+  risk/return plane), and the risk-free rate is disclosed as the exact
+  configured value this deployment actually uses.
+-->
+  <h1>Methodology</h1>
+  <p class="methodology__intro">
+    This page documents, in one place, every convention, estimator, threshold and
+    identifier the Portfolio Decision Engine uses to turn a portfolio and a mandate into
+    a recommendation. Every number below is read directly from the same objects the
+    pipeline itself runs against — nothing here is a separately maintained copy that
+    could drift from the code.
+  </p>
+
+  <h2>1. Conventions</h2>
+  <p>
+    A run's every calculation is expressed against exactly one of the named conventions
+    below. Each is defined once, in <code>domain/conventions.py</code>, and referenced by
+    identity everywhere it is used — never re-derived or re-stated at a second call site.
+    In particular, expected return on the risk/return plane (the current portfolio, the
+    proposed portfolio, and — once the A+ Efficient Frontier is built — every plotted
+    frontier point) uses <strong>one</strong> convention, <code>RET_ARITH_ANN</code>,
+    everywhere, and the Sharpe ratio's numerator and denominator are required to share
+    that same basis.
+  </p>
+  <table class="methodology__conventions">
+    <thead>
+      <tr>
+        <th>Id</th>
+        <th>Name</th>
+        <th>Definition</th>
+        <th>Where it may be used</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for convention in conventions -%}
+      <tr>
+        <td><code>{{ convention.id }}</code></td>
+        <td>{{ convention.name }}</td>
+        <td>{{ convention.definition }}</td>
+        <td>{{ convention.where_used }}</td>
+      </tr>
+      {% endfor -%}
+    </tbody>
+  </table>
+
+  <h2>2. Estimators</h2>
+  <p>
+    Expected return (μ) is the sample mean of each ticker's daily simple returns,
+    annualised by the trading-days factor above (<code>RET_ARITH_ANN</code>). Volatility
+    and the covariance matrix (Σ) both use a Ledoit-Wolf shrinkage estimate of the
+    covariance of daily simple returns, annualised the same way (<code>COV_LW_ANN</code>)
+    — shrinkage toward a structured target reduces the estimation noise a plain sample
+    covariance matrix carries at this sample size. A separate, explicitly backward-looking
+    statistic, realized CAGR (<code>RET_CAGR_REALIZED</code>), is also computed per asset
+    from the compounded, daily-rebalanced return series — it is reported for context but
+    is never plotted on the risk/return plane and never feeds the optimizer, because
+    geometric returns are not linear in portfolio weights the way arithmetic returns are.
+  </p>
+  <p>
+    μ and Σ are each computed exactly once per run, in the TRANSFORM stage, and every
+    downstream stage — risk analysis, the optimizer, the comparison, and the A+ frontier
+    once it exists — receives the identical objects by reference rather than recomputing
+    either. A dedicated identity assertion checks this at the comparison stage, so two
+    sides of any comparison structurally cannot be built from two different estimates of
+    μ or Σ.
+  </p>
+  <p>
+    The risk-free rate used in every Sharpe-ratio calculation on this deployment is
+    currently <strong>{{ "%.2f"|format(risk_free_rate * 100) }}%</strong>
+    (<code>{{ risk_free_rate }}</code>) — a configured input threaded into the pipeline at
+    run time, displayed here as the value this deployment is actually running with, not a
+    hardcoded assumption baked into the Sharpe-ratio formula itself.
+  </p>
+
+  <h2>3. The optimizer</h2>
+  <p>
+    Every proposed portfolio is found by <strong>constrained numerical optimization</strong>
+    (SciPy's SLSQP solver) — never by sampling random weight vectors and keeping the best
+    one. Two objectives are supported: maximum Sharpe ratio and minimum volatility, each
+    solved from a deterministic starting point (equal weighting across the universe,
+    derived from the number of assets, never randomised), subject to the mandate's own
+    position bounds plus the two constraints every mandate carries implicitly — the
+    portfolio is fully invested (weights sum to one) and long-only (no negative weights).
+  </p>
+  <p>
+    A mandate's rules are declared once, in configuration, and consumed by two stages from
+    the identical rule objects: the compliance check evaluates the current portfolio
+    against them, and the optimizer translates the same objects directly into solver
+    bounds — there are two consumers of one definition, not two independently maintained
+    representations that could disagree. After the solver converges, the solution is
+    re-verified against the same mandate-evaluation logic the compliance check itself
+    uses, before it is returned; a solution that fails that re-check is never returned as
+    though it were valid.
+  </p>
+  <p>
+    Infeasibility is reported honestly rather than worked around. Where the mandate's
+    rules are contradictory in a way the supported rule grammar can decide without
+    solving — an inverted bound, position lower bounds that sum to more than the whole
+    portfolio, or position upper bounds that sum to less than it — the contradicting rules
+    are named directly, before any solve is attempted. Where the solver itself reports
+    infeasibility and no such deterministic contradiction was found, the system reports
+    <code>MANDATE INFEASIBLE — NO COMPLIANT PORTFOLIO FOUND</code> and lists every active
+    rule impartially. In neither case does the system claim to have identified the
+    smallest set of rules that conflict — that is a harder problem this system does not
+    attempt, and no part of this product claims otherwise. No mandate rule is ever
+    silently relaxed, discarded or reinterpreted to manufacture a solution; an infeasible
+    mandate produces an infeasible result, never a portfolio derived from a quietly
+    weakened rule set.
+  </p>
+  <p>
+    <strong>Efficient Frontier (secondary visualization, not required for Application
+    Ready).</strong> The design calls for the same solver, called repeatedly at a grid of
+    target returns to trace two curves — one under the mandate's own constraints, one with
+    only the long-only/fully-invested constraints — with every point a genuine constrained
+    solve and no random sampling anywhere. As of this page, that frontier-generation code
+    has not yet been built in this codebase; this paragraph describes the intended design,
+    not a shipped capability, and this page will be corrected the moment that changes.
+  </p>
+
+  <h2>4. The cost model</h2>
+  <p>
+    Transaction costs and a turnover-aware optimizer objective are <strong>not built in
+    this codebase yet</strong>. They are scoped for a later phase of this project, to be
+    parameterised from a dedicated configuration file and disclosed on screen next to the
+    comparison once implemented. Today, the trade list and one-way turnover are computed
+    and shown, but no cost-in-basis-points figure exists anywhere in this system — this
+    page does not, and will not, show a transaction-cost number until that model is
+    actually built.
+  </p>
+
+  <h2>5. Identity, determinism and the run record</h2>
+  <p>
+    Every run carries operational detail — wall-clock timestamps, retrieval time, cache
+    age, stage durations — that genuinely differs between two executions of the very same
+    analysis. Rather than claim two executions ever produce byte-identical records, this
+    system makes three separate, narrower and independently verifiable claims through
+    three identifiers:
+  </p>
+  <table class="methodology__identity">
+    <thead>
+      <tr>
+        <th>Identifier</th>
+        <th>Derived from</th>
+        <th>Deterministic?</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>analysis_fingerprint</code></td>
+        <td>Semantic inputs only — portfolio holdings, mandate id and rule digest, as-of
+          date, lookback, config version, code version, seed</td>
+        <td>Yes — identical semantic inputs give an identical fingerprint</td>
+      </tr>
+      <tr>
+        <td><code>execution_id</code></td>
+        <td>A fresh, time-ordered unique value generated at the start of each execution</td>
+        <td>No, by design — two executions of the same analysis are two distinct
+          executions, and are meant to be distinguishable</td>
+      </tr>
+      <tr>
+        <td><code>result_digest</code></td>
+        <td>The canonical analytical result only, excluding every operational field</td>
+        <td>Yes — identical semantic inputs give an identical digest</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>
+    The governing claim, stated precisely: the same semantic input produces the same
+    <code>analysis_fingerprint</code>, which in turn is associated with the same
+    <code>result_digest</code> and the same canonical analytical result. Nothing stronger
+    is claimed — operational metadata such as timestamps, retrieval time, cache age and
+    stage durations is deliberately excluded from <code>result_digest</code> and is
+    expected to differ between two otherwise-identical executions. A run that halts before
+    producing any analytical result carries an <code>analysis_fingerprint</code> and an
+    <code>execution_id</code>, but no <code>result_digest</code> — there is nothing to
+    digest yet, and this is shown explicitly rather than as an empty or zero value.
+  </p>
+  <p>
+    A useful property falls out of this design at no extra cost: if two executions share
+    the same <code>analysis_fingerprint</code> but produce two different
+    <code>result_digest</code> values, that combination means the underlying market data
+    itself changed between the two executions — a provider-side revision, a corrected
+    price, or a changed adjustment — not a defect in this system. The system does not act
+    on that signal automatically, but reporting the two hashes separately, rather than
+    collapsing them into one, is exactly what makes that divergence observable to anyone
+    comparing two runs. This page states that plainly, as the design intends it to.
+  </p>
+  <p>
+    The full run record — identity, inputs, provenance (semantic and operational,
+    separately labelled), the conventions used, every stage's outcome, and the results
+    themselves — is viewable and downloadable from every completed or halted run's own
+    result page.
+  </p>
+
+  <h2>6. Coverage-threshold policy</h2>
+  <p>
+    A security's inception falling inside the requested lookback window is reported, never
+    punished automatically. Its available history is shown, and whether the run
+    <code>PASS</code>es, <code>WARN</code>s or <code>FAIL</code>s over that ticker is
+    decided against the explicit thresholds below — a young security with dense, clean
+    history can legitimately pass; a security with sparse history fails on coverage, not
+    on age. Under no outcome is a ticker ever silently dropped, substituted or reweighted:
+    every adjustment is either a named <code>WARN</code> or a <code>FAIL</code>.
+  </p>
+  <p>
+    The thresholds currently in force on this deployment (read live from
+    <code>domain/quality.py</code>'s <code>QualityThresholds</code> defaults — no
+    dedicated configuration file for these values exists yet in this codebase, a disclosed
+    and honest gap rather than a silent one):
+  </p>
+  <table class="methodology__thresholds">
+    <thead>
+      <tr>
+        <th>Threshold</th>
+        <th>Current value</th>
+        <th>Governs</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>fail_coverage_ratio</code></td>
+        <td>{{ quality_thresholds.fail_coverage_ratio }}</td>
+        <td>A ticker's coverage ratio below this value fails the run</td>
+      </tr>
+      <tr>
+        <td><code>warn_coverage_ratio</code></td>
+        <td>{{ quality_thresholds.warn_coverage_ratio }}</td>
+        <td>A ticker's coverage ratio between this value and the fail threshold warns</td>
+      </tr>
+      <tr>
+        <td><code>min_observations_per_asset</code></td>
+        <td>{{ quality_thresholds.min_observations_per_asset }}</td>
+        <td>The fewest raw observations a ticker may have before it fails, independent of
+          its coverage ratio</td>
+      </tr>
+      <tr>
+        <td><code>min_common_observations</code></td>
+        <td>{{ quality_thresholds.min_common_observations }}</td>
+        <td>The fewest observations the aligned common window shared by every requested
+          ticker may span before the whole request fails</td>
+      </tr>
+      <tr>
+        <td><code>warn_common_window_ratio</code></td>
+        <td>{{ quality_thresholds.warn_common_window_ratio }}</td>
+        <td>The aligned common window's span, as a fraction of the requested lookback,
+          below which the run warns that the window is materially shorter than requested</td>
+      </tr>
+      <tr>
+        <td><code>max_gap_days</code></td>
+        <td>{{ quality_thresholds.max_gap_days }}</td>
+        <td>The longest run of consecutive missing observations tolerated in one ticker's
+          own series before the run fails</td>
+      </tr>
+      <tr>
+        <td><code>max_stale_days</code></td>
+        <td>{{ quality_thresholds.max_stale_days }}</td>
+        <td>The longest run of consecutive, identically repeated prices tolerated before
+          the run fails</td>
+      </tr>
+      <tr>
+        <td><code>warn_missing_pct</code></td>
+        <td>{{ quality_thresholds.warn_missing_pct }}</td>
+        <td>The fraction of a ticker's own observations that may be missing before the run
+          warns</td>
+      </tr>
+      <tr>
+        <td><code>fail_missing_pct</code></td>
+        <td>{{ quality_thresholds.fail_missing_pct }}</td>
+        <td>The declared upper bound of the missing-observations warning band</td>
+      </tr>
+      <tr>
+        <td><code>outlier_sigma</code></td>
+        <td>{{ quality_thresholds.outlier_sigma }}</td>
+        <td>The number of a ticker's own standard deviations a single day's return may
+          deviate from that ticker's own mean before the run warns</td>
+      </tr>
+      <tr>
+        <td><code>cache_max_age</code></td>
+        <td>{{ quality_thresholds.cache_max_age }}</td>
+        <td>The longest a served cache entry may be before the run warns that the data may
+          be stale</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>7. Limitations register</h2>
+  <p>
+    Stated plainly, alongside every number above, rather than left implicit or buried in a
+    separate document:
+  </p>
+  <ul class="methodology__limitations">
+    {% for note in limitations -%}
+    <li>{{ note }}</li>
+    {% endfor -%}
+  </ul>
+
+  <p><a href="/">Start a run</a></p>
+</body>
+</html>
