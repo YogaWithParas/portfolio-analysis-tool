@@ -137,7 +137,9 @@ conservative choice:
 
 from __future__ import annotations
 
+import dataclasses
 import enum
+from collections.abc import Mapping as _ABCMapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Mapping
@@ -918,3 +920,169 @@ def build_run_record(full_run_result: "FullRunResult", execution_id: str) -> Run
             completed=not outcome.halted, halted_at=outcome.halted_at
         ),
     )
+
+
+# =============================================================================
+# RunRecord JSON serialization -- TECH_SPEC.md §6.5. BUILD_BACKLOG.md ticket 6.8.
+# =============================================================================
+#
+# Acceptance criterion (verbatim): "Downloadable, valid JSON."
+#
+# --- Scope: what this ticket is, and is not ---------------------------------
+#
+# `build_run_record` (above, ticket 4.5) builds the Python `RunRecord`
+# structure TECH_SPEC.md §6.5 describes; it deliberately does not
+# serialize it ("no JSON serialisation ... `api`/`web` remain placeholder
+# packages" -- that section's own top-of-block docstring, unmodified
+# above). This ticket closes that gap: `run_record_to_json_dict` (below)
+# turns a real `RunRecord` into a genuinely JSON-serializable Python
+# structure (`dict`/`list`/`str`/`float`/`int`/`bool`/`None`) -- consumed
+# by `api/app.py`'s `GET /runs/{execution_id}/record` download route
+# (TECH_SPEC.md §10's own API surface table) and by
+# `web/templates/_run_record.html`'s "viewable" rendering on the result
+# page (MVP_SPEC.md §4 S2 element 10: "Run record -- the manifest,
+# viewable and downloadable."). Actually calling `json.dumps` on the
+# resulting `dict` is left to each caller (`api/app.py`) -- this module
+# stays free of a hardcoded JSON text-formatting choice (indentation,
+# separators) that is a presentation decision, not a structural one.
+#
+# --- Design: a new, independent recursive renderer, not a reuse of
+#     `pipeline.identity._canonical_repr` --------------------------------------
+#
+# `pipeline/identity.py`'s private `_canonical_repr` already solves the
+# identical *traversal* shape -- recurse through a frozen-dataclass tree,
+# tuples, `Mapping`s, `enum.Enum`, `date`, `timedelta` -- for a different
+# job: producing a single, rounded, hash-stable STRING for `result_digest`.
+# That module marks `_canonical_repr` private (a leading underscore, no
+# re-export) and rounds every float to `_CANONICAL_FLOAT_PRECISION`
+# specifically so two runs whose floats differ only in, say, the
+# seventeenth decimal digit digest identically -- a property this ticket's
+# job does NOT want: the downloadable run record is meant to carry the
+# real, full-precision analytical values a reader (or a downstream tool)
+# might actually consume, not a digest-stable approximation of them.
+# `_run_record_json_value` (below) is therefore a new, independent
+# recursive renderer, written for this ticket, producing genuine JSON
+# types rather than a hashable string -- mirroring `_canonical_repr`'s
+# overall traversal shape without importing or calling that function.
+#
+# --- Design: per-type rendering choices, disclosed ---------------------------
+#
+#   - `enum.Enum` members (`StageStatus`, `StageName`, and -- deeper in
+#     `RunResults` -- `domain.mandate.RuleStatus`, `domain.quality.
+#     CheckStatus`) render as their `.name` (e.g. `"PASS"`, `"VALIDATE"`),
+#     never `.value` -- the same choice `pipeline.identity._canonical_
+#     repr` already made for the same enum kinds
+#     (`f"{type(value).__name__}.{value.name}"`), and a stable,
+#     human-readable identifier rather than a raw underlying int
+#     (`CheckStatus` is an `IntEnum`).
+#   - `date`/`datetime` render as `.isoformat()` -- unambiguous,
+#     machine-parseable, matching `pipeline.identity.analysis_
+#     fingerprint`'s/`_canonical_repr`'s own choice for `date`.
+#   - `timedelta` renders as `.total_seconds()`, a genuine JSON number --
+#     matching `pipeline.identity`'s own `total_seconds()` precedent for
+#     the same type, but as a number rather than a fixed-precision string,
+#     since this is a display/export structure, not a digest input.
+#   - `float`/`int`/`str`/`bool`/`None` pass through as their native JSON
+#     equivalents, unrounded -- see "Design: a new, independent recursive
+#     renderer" above for why this deliberately does not reuse
+#     `_canonical_repr`'s rounding.
+#   - A dataclass instance renders as a JSON object keyed by declared
+#     field name, in declared field order. `dataclasses.fields(value)`
+#     skips `ClassVar`-annotated attributes (e.g. `PortfolioExpectedReturn.
+#     convention`) by Python's own data model, so those are never emitted
+#     here either -- mirroring `_canonical_repr`'s identical, already-
+#     reviewed omission of the same `ClassVar` convention fields.
+#   - A `Mapping` (e.g. `Weights`/`ComponentRiskContribution` --
+#     `domain/portfolio.py`'s `TickerLabelled`; `CheckResult.
+#     measured_value`; `RuleEvaluation.measured_value`; `RunStageRecord.
+#     key_outputs`) renders as a JSON object, its keys sorted
+#     (`sorted(value, key=str)`) for deterministic output regardless of
+#     the `Mapping`'s own iteration order -- `TickerLabelled.__iter__`
+#     already yields sorted tickers (TECH_SPEC.md §7), so this is a no-op
+#     there, but is applied uniformly rather than only where it happens to
+#     already hold.
+#   - A `tuple`/`list` renders as a JSON array, in the SAME order as the
+#     input -- never re-sorted here, since every tuple/list appearing in
+#     this tree (`RunRecord.stages`, `RunProvenanceSemantic.coverage`,
+#     `Explanation.statements`, `TradeList.trades`, ...) is already
+#     constructed in a deliberate, meaningful order (`StageName` order,
+#     ticker-sorted order, template-priority order, magnitude-descending
+#     order) upstream, per each type's own docstring -- re-sorting here
+#     would discard that meaning.
+#   - Anything else raises `TypeError` -- TECH_SPEC.md §9: "A crash is
+#     preferable to a wrong number." A value type this renderer does not
+#     recognise must not be silently stringified or dropped.
+#
+# --- Design: the top-level structure preserves `RunRecord`'s own field
+#     grouping, not flattened ------------------------------------------------
+#
+# `RunRecord` (above) is itself a dataclass, so `_run_record_json_value
+# (record)` returns a JSON object keyed exactly `identity` / `inputs` /
+# `provenance` / `conventions` / `stages` / `results` / `explanation` /
+# `terminal_status` -- `RunRecord`'s own declared field order, per this
+# module's own "RunRecord" section docstring ("Design: mirrors the
+# document's own top-level shape structurally") -- and `provenance` in
+# turn nests two distinct sub-objects, `semantic` and `operational`,
+# because `RunProvenance` is itself a dataclass with exactly those two
+# fields. The deterministic/operational separation TECH_SPEC.md §6.5
+# requires ("The separation is explicit in the document structure") is
+# therefore genuinely present in the JSON output too, not merely in the
+# Python type this function was built from.
+
+
+def _run_record_json_value(value: object) -> Any:
+    """Recursively render `value` into a JSON-serializable structure.
+
+    See this module's "RunRecord JSON serialization" section docstring
+    (above) for the full, disclosed, per-type contract this implements.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, enum.Enum):
+        return value.name
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, timedelta):
+        return value.total_seconds()
+    if isinstance(value, (float, int, str)):
+        return value
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            f.name: _run_record_json_value(getattr(value, f.name))
+            for f in dataclasses.fields(value)
+        }
+    if isinstance(value, _ABCMapping):
+        return {str(key): _run_record_json_value(value[key]) for key in sorted(value, key=str)}
+    if isinstance(value, (tuple, list)):
+        return [_run_record_json_value(item) for item in value]
+    raise TypeError(
+        f"run_record_to_json_dict: no JSON representation defined for value of type "
+        f"{type(value)!r} ({value!r}) -- add explicit handling to _run_record_json_value "
+        "rather than falling back to an ambiguous default"
+    )
+
+
+def run_record_to_json_dict(record: RunRecord) -> dict[str, Any]:
+    """Render `record` into a genuinely JSON-serializable `dict`.
+
+    Top-level keyed exactly `identity`/`inputs`/`provenance`/
+    `conventions`/`stages`/`results`/`explanation`/`terminal_status` --
+    `RunRecord`'s own declared field order, preserved rather than
+    flattened, so the deterministic/operational separation TECH_SPEC.md
+    §6.5 requires stays "explicit in the document structure" in the JSON
+    output too. See this module's "RunRecord JSON serialization" section
+    docstring (above) for the full per-type rendering contract.
+
+    The caller (`api/app.py`) is responsible for `json.dumps`-ing the
+    returned `dict` -- see this module's "Scope" note above for why that
+    presentation choice is left out of this function.
+    """
+    rendered = _run_record_json_value(record)
+    assert isinstance(rendered, dict), (
+        "run_record_to_json_dict: RunRecord is itself a dataclass, so "
+        "_run_record_json_value(record) always returns a dict -- if this fires, it is a bug "
+        "in _run_record_json_value's own dataclass branch."
+    )
+    return rendered

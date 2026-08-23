@@ -1,0 +1,51 @@
+{#
+  BUILD_BACKLOG.md ticket 6.8 -- run record view + JSON download, with
+  deterministic and operational sections visibly separated.
+
+  MVP_SPEC.md §4 S2 element 10 (read directly this session): "Run record --
+  the manifest, viewable and downloadable." TECH_SPEC.md §6.5 (read directly
+  this session): "Written as JSON per execution, viewable and downloadable.
+  It contains both the deterministic and the operational material, clearly
+  separated ... The separation is explicit in the document structure, so a
+  reader can see which parts are reproducible and which are not."
+
+  Positioned last among this page's included partials (after ticket 6.7's
+  failure detail and ticket 6.6's four analytics partials) -- S2's own
+  numbered element list runs 1-10, and this is element 10; elements 7-9
+  (Efficient Frontier, historical stress, assumptions & limitations) remain
+  out of this ticket's scope and are not rendered anywhere on this page yet.
+
+  --- Design: "viewable" is the full, pretty-printed JSON in a <pre> block -
+  TECH_SPEC.md §1.1 (read directly this session) forbids client-side
+  JavaScript before Application Ready, ruling out an interactive/
+  collapsible JSON tree widget. The honest, zero-JS-consistent choice is to
+  show the reader the exact document they would also download, verbatim,
+  pretty-printed for readability -- never a hand-summarised subset that
+  could drift from what the download actually contains.
+
+  `record_json` (below) is computed exactly once per response, server-side,
+  by `api/app.py`'s `_run_record_json_text` (`pipeline.context.
+  run_record_to_json_dict` + `json.dumps(..., indent=2)`) -- the SAME text
+  the `GET /runs/{execution_id}/record` download route serves, so this
+  page's "viewable" rendering and the downloaded file are never two
+  independently-formatted renderings of the same record.
+
+  Context: `record` (pipeline.context.RunRecord, for the download link's
+  own `execution_id`) and `record_json` (str, the pretty-printed JSON text
+  described above).
+#}
+<div class="run-record">
+  <h2>Run record</h2>
+  <p class="run-record__intro">
+    The full manifest for this execution — identity, inputs, provenance
+    (semantic and operational, separately labelled), conventions, every
+    stage outcome, results and explanation — exactly as structured below.
+    Also downloadable as JSON:
+    <a
+      class="run-record__download-link"
+      href="/runs/{{ record.identity.execution_id }}/record"
+      download="run-record-{{ record.identity.execution_id }}.json"
+    >download run record (JSON)</a>.
+  </p>
+  <pre class="run-record__json">{{ record_json }}</pre>
+</div>

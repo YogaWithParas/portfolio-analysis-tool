@@ -130,23 +130,54 @@ minimal, honest rendering sufficient to prove "execute and render."
 
 `_run_records` (below) is a plain, module-level, in-process `dict`
 keyed by `execution_id` — an intentionally ephemeral cache (lost on
-process restart); no durable `RunRecord` JSON persistence exists yet
-(ticket 6.8's own, later job, which also owns the separate
-`GET /runs/{execution_id}/record` download route — NOT built here).
-`GET /runs/{execution_id}` (below) looks a run up in this same dict and
-renders the identical template; an unknown `execution_id` raises
-`fastapi.HTTPException(404)`, never a crash or a fabricated result.
+process restart). `GET /runs/{execution_id}` (below) looks a run up in
+this same dict and renders the identical template; an unknown
+`execution_id` raises `fastapi.HTTPException(404)`, never a crash or a
+fabricated result.
+
+--- Ticket 6.8 (run record view + JSON download) ----------------------------
+
+TECH_SPEC.md §10's own API surface table (read directly this session)
+names `GET /runs/{execution_id}/record` — "Run record JSON (download)" —
+as the route this ticket's own predecessor comment (this module's ticket
+6.3 section, above) already flagged as deliberately not built there.
+`get_run_record`, below, is that route: it reuses the SAME `_run_records`
+ephemeral store `get_run_result` already reads (no second store), renders
+the real `pipeline.context.RunRecord` via `pipeline.context.
+run_record_to_json_dict` (never re-derived or partially rebuilt in this
+module), and returns it as a `Content-Disposition: attachment` JSON
+download — `fastapi.responses.Response` with a hand-built body via
+`json.dumps`, rather than `JSONResponse`, so this route controls both the
+attachment header and the indentation (`indent=2`) the "viewable"
+rendering below also uses, so the two never disagree. An unknown
+`execution_id` raises the identical `fastapi.HTTPException(404)`
+`get_run_result` raises for the same condition.
+
+`_run_record_json_text` (below) is the one place `json.dumps(
+run_record_to_json_dict(record), indent=2)` is called — both `submit_run`
+and `get_run_result` (rendering `run_result.html`, whose
+`web/templates/_run_record.html` partial shows this same text in a
+`<pre>` block, MVP_SPEC.md §4 S2 element 10's "viewable" half) and
+`get_run_record` (the download route, S2 element 10's "downloadable"
+half) call this one function, so the page's "viewable" rendering and the
+downloaded file are always byte-identical in content — never two
+independently-formatted renderings of the same record that could drift
+apart. TECH_SPEC.md §1.1's zero-JavaScript constraint rules out an
+interactive/collapsible JSON viewer before Application Ready; the
+honest, zero-JS-consistent choice is showing the reader the exact
+document they would also download, pretty-printed for readability.
 """
 
 from __future__ import annotations
 
+import json
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 import yaml  # type: ignore[import-untyped]  # PyYAML ships no inline type stubs
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
@@ -156,7 +187,11 @@ from portfolio_decision_engine.adapters.market_data import YFinanceProvider
 from portfolio_decision_engine.api.schemas import RunSubmissionRequest
 from portfolio_decision_engine.domain.market_data import PriceProvider
 from portfolio_decision_engine.domain.optimizer import Objective
-from portfolio_decision_engine.pipeline.context import RunRecord, build_run_record
+from portfolio_decision_engine.pipeline.context import (
+    RunRecord,
+    build_run_record,
+    run_record_to_json_dict,
+)
 from portfolio_decision_engine.pipeline.stages import FullRunResult, run_full_pipeline
 
 app = FastAPI(title="Portfolio Decision Engine")
@@ -259,6 +294,17 @@ accepted_submissions: list[RunSubmissionRequest] = []
 # see this module's docstring, "Rendering, and the ephemeral run-result
 # store".
 _run_records: dict[str, RunRecord] = {}
+
+
+def _run_record_json_text(record: RunRecord) -> str:
+    """The one place `RunRecord` is rendered to pretty-printed JSON text -- ticket 6.8.
+
+    See this module's docstring, "Ticket 6.8", for why both the
+    "viewable" `<pre>` block (`web/templates/_run_record.html`) and the
+    `GET /runs/{execution_id}/record` download route call this same
+    function rather than formatting the JSON independently.
+    """
+    return json.dumps(run_record_to_json_dict(record), indent=2)
 
 # Ticket 6.3's own disclosed, non-magic defaults -- see this module's
 # docstring for the reasoning behind each.
@@ -520,7 +566,11 @@ async def submit_run(
     record = build_run_record(full_run_result, full_run_result.execution_id)
     _run_records[full_run_result.execution_id] = record
 
-    return templates.TemplateResponse(request, "run_result.html", {"record": record})
+    return templates.TemplateResponse(
+        request,
+        "run_result.html",
+        {"record": record, "record_json": _run_record_json_text(record)},
+    )
 
 
 @app.get("/runs/{execution_id}")
@@ -542,4 +592,34 @@ def get_run_result(request: Request, execution_id: str) -> Any:
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"no run found for execution_id={execution_id!r}",
         )
-    return templates.TemplateResponse(request, "run_result.html", {"record": record})
+    return templates.TemplateResponse(
+        request,
+        "run_result.html",
+        {"record": record, "record_json": _run_record_json_text(record)},
+    )
+
+
+@app.get("/runs/{execution_id}/record")
+def get_run_record(execution_id: str) -> Response:
+    """`GET /runs/{execution_id}/record` -- BUILD_BACKLOG.md ticket 6.8, "Run record JSON
+    (download)" (TECH_SPEC.md §10's own API surface table, read directly this session).
+    Acceptance criterion, verbatim: "Downloadable, valid JSON."
+
+    See this module's docstring, "Ticket 6.8", for the full design. Reuses
+    the SAME `_run_records` ephemeral store `get_run_result` (above)
+    reads -- no second store. An unknown `execution_id` raises the
+    identical `fastapi.HTTPException(404)` `get_run_result` raises for the
+    same condition, never a crash or a fabricated record.
+    """
+    record = _run_records.get(execution_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"no run found for execution_id={execution_id!r}",
+        )
+    body = _run_record_json_text(record).encode("utf-8")
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="run-record-{execution_id}.json"'},
+    )
