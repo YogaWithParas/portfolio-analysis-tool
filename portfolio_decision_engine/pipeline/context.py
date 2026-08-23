@@ -160,7 +160,7 @@ from portfolio_decision_engine.domain.mandate import (
     mandate_rule_digest,
 )
 from portfolio_decision_engine.domain.portfolio import Weights
-from portfolio_decision_engine.domain.quality import TickerCoverage
+from portfolio_decision_engine.domain.quality import DataQualityReport, TickerCoverage
 
 # `RunRecord` (below) is built FROM `pipeline.stages.FullRunResult`/`RunArtifacts`
 # and calls three functions defined in `pipeline.identity`
@@ -677,12 +677,32 @@ class RunResults:
     genuinely produced up to that point (e.g. `current_compliance` may be
     populated by STAGE 5 CHECK_MANDATE even though the run later halted at
     STAGE 6 OPTIMIZE, leaving `proposed_weights`/`comparison` `None`).
+
+    `quality_report` -- BUILD_BACKLOG.md ticket 6.7 -- is the real
+    `domain.quality.DataQualityReport` STAGE 2 VALIDATE built
+    (`artifacts.quality_report`), embedded by reference, never copied or
+    reimplemented: one `CheckResult` per registered check, each carrying
+    its own `check_id`/`status`/`measured_value`/`threshold`/
+    `affected_tickers`. `_stage_validate` (`pipeline/stages.py`) sets
+    `artifacts.quality_report` unconditionally once price retrieval
+    itself succeeds -- i.e. it is populated on PASS, WARN, *and* FAIL
+    alike (a FAIL is decided FROM this same report, after it is built),
+    so this field lets a failure view render every failed/warned check's
+    real measured value and threshold, not merely the check-id strings
+    `RunStageRecord.key_outputs["failed_checks"]` already carries. It is
+    `None` only when STAGE 2 VALIDATE never obtained a price history at
+    all (the provider itself raised, or VALIDATE never ran because the
+    run halted at INGEST) -- the identical condition
+    `_build_run_provenance`'s own `artifacts.price_history is None`
+    guard already uses for `RunProvenance`, since a `DataQualityReport`
+    cannot exist without a retrieved panel to check.
     """
 
     comparison: ComparisonResult | None
     current_compliance: ComplianceReport | None
     proposed_compliance: ComplianceReport | None
     proposed_weights: Weights | None
+    quality_report: DataQualityReport | None
 
 
 @dataclass(frozen=True)
@@ -831,6 +851,7 @@ def _build_run_results(artifacts: "RunArtifacts") -> RunResults:
             if artifacts.optimization_result is not None
             else None
         ),
+        quality_report=artifacts.quality_report,
     )
 
 

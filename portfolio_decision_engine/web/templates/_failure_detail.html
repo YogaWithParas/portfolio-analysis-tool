@@ -1,0 +1,145 @@
+{#
+  BUILD_BACKLOG.md ticket 6.7 -- the failure view: the failing stage expanded.
+
+  MVP_SPEC.md §4 S3 (read directly this session), verbatim: "The run strip
+  halted, the failing stage expanded, each failed check with its measured
+  value and threshold, and a plain-English statement of what is required
+  to proceed. No analytics, no charts, no partial numbers." This partial
+  renders exactly S3's second and third elements ("the failing stage
+  expanded" / "each failed check with its measured value and threshold" /
+  "a plain-English statement of what is required to proceed") -- S3's
+  first element (the halted run strip) is already `_run_strip.html`
+  (ticket 6.4), and this partial is positioned immediately after it in
+  `run_result.html`, matching S3's own literal ordering as closely as the
+  established single-template architecture (tickets 6.4-6.6, which render
+  the same `run_result.html` for both completed and halted runs) allows.
+
+  Context: `record` (pipeline.context.RunRecord). Every value below is
+  read directly off `record.stages` / `record.results.quality_report` /
+  `record.terminal_status` -- never re-derived or fabricated.
+
+  --- Design: two check-detail shapes, depending on which stage halted ----
+
+  TECH_SPEC.md §4 STAGE 1 INGEST's own FAILURE CONDITION row (read
+  directly this session) names a single, whole-request condition with no
+  per-check registry -- "the failure is a single named condition with a
+  plain-English reason" (this ticket's own coordinator brief, restated by
+  id, not quoted as spec text). STAGE 2 VALIDATE's own OUTPUT row (read
+  directly this session), by contrast, is "one CheckResult per check: id,
+  status, measured value, threshold, affected tickers" -- a real, richer
+  registry. `pipeline/context.py`'s `RunResults.quality_report` (this
+  ticket's own new field, sourced from `artifacts.quality_report`) exposes
+  that registry whenever STAGE 2 VALIDATE genuinely ran (populated on
+  PASS/WARN/FAIL alike, per that field's own docstring) -- so:
+
+    - When the halting stage's own `key_outputs`/`quality_report` shows a
+      real per-check registry (i.e. `record.results.quality_report is not
+      none` -- in practice this is STAGE 2 VALIDATE, the only stage that
+      ever populates it), this partial renders one table row per
+      FAIL/WARN `CheckResult` (`DataQualityReport.non_passing()` --
+      `domain/quality.py`, read directly this session -- already excludes
+      PASS results), naming `check_id`/`status`/`threshold`/every
+      `measured_value` entry/`affected_tickers`, never only the check-id
+      strings `_run_strip.html`'s own `key_outputs.failed_checks` already
+      shows.
+    - Otherwise (every other stage, including INGEST), there is no
+      per-check registry to render -- this partial falls back to the
+      halting stage's own `RunStageRecord.warnings[0]` (its real FAIL
+      `StageResult.summary`, per `pipeline/context.py`'s own "Design:
+      `RunStageRecord.key_outputs`/`.warnings`" section, read directly
+      this session), never inventing a per-check breakdown a stage
+      genuinely does not have.
+
+  --- Design: "a plain-English statement of what is required to proceed" -
+
+  No field anywhere on `RunRecord` records prescriptive remediation
+  advice -- nothing in this codebase computes "what is required to
+  proceed" as data. This partial states one generic, honestly-templated
+  sentence keyed only on which stage halted (never on the specific
+  measured values above it, which are shown separately and stand on
+  their own) -- "correct the portfolio input and resubmit" for an INGEST
+  halt, "resolve the data-quality issue(s) named above ... and resubmit"
+  for a VALIDATE halt, a stage-neutral fallback otherwise. This is UI
+  copy grounded directly in which stage failed, not a financial or
+  data-quality judgment about any specific run.
+
+  --- Design: "no analytics ... no partial numbers" -----------------------
+
+  This partial renders nothing at all beyond the identity/check-detail
+  facts already described above when `record.terminal_status.completed`
+  is `False` -- no analytics artefact (`comparison`/`current_compliance`/
+  `proposed_compliance`/`proposed_weights`) is read here. When the run
+  DID complete (`record.terminal_status.completed` is `True`), this
+  partial renders one honest sentence stating there is no failing stage
+  to expand -- never fabricating a failure that did not happen, and never
+  silently rendering an empty section either.
+#}
+<div class="failure-detail">
+  <h2>Failing stage</h2>
+
+  {% if record.terminal_status.completed -%}
+    <p class="failure-detail__absent">
+      This run completed -- no stage failed, so there is nothing to expand here.
+    </p>
+  {%- else -%}
+    {% set halted_at = record.terminal_status.halted_at -%}
+    {% set found = namespace(stage_record=none) -%}
+    {% for stage in record.stages -%}
+      {%- if stage.stage == halted_at -%}
+        {% set found.stage_record = stage -%}
+      {%- endif -%}
+    {% endfor -%}
+
+    <p class="failure-detail__summary">
+      Halted at <strong>{{ halted_at.value }}</strong>.
+      {%- if found.stage_record is not none and found.stage_record.warnings %}
+        {{ found.stage_record.warnings[0] }}.
+      {%- else %}
+        No further detail was recorded for this stage.
+      {%- endif %}
+    </p>
+
+    {% if record.results.quality_report is not none -%}
+      {% set non_passing = record.results.quality_report.non_passing() -%}
+      <h3>Failed and warned checks</h3>
+      <table class="failure-detail__checks">
+        <thead>
+          <tr>
+            <th>Check</th>
+            <th>Status</th>
+            <th>Threshold</th>
+            <th>Measured value(s)</th>
+            <th>Affected ticker(s)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for check in non_passing -%}
+            <tr>
+              <td>{{ check.check_id }}</td>
+              <td>{{ check.status.name }}</td>
+              <td>{{ "%.4f"|format(check.threshold) }}</td>
+              <td>
+                {% for key in check.measured_value.keys() | sort -%}
+                  {{ key }}: {{ "%.4f"|format(check.measured_value[key]) }}{% if not loop.last %}, {% endif -%}
+                {% endfor -%}
+              </td>
+              <td>{{ check.affected_tickers | join(", ") }}</td>
+            </tr>
+          {% endfor -%}
+        </tbody>
+      </table>
+    {%- endif %}
+
+    <p class="failure-detail__remediation">
+      {%- if halted_at.value == "INGEST" %}
+        To proceed: correct the issue named above in the portfolio input file and resubmit the run.
+      {%- elif halted_at.value == "VALIDATE" %}
+        To proceed: resolve the data-quality issue(s) named above -- for example by supplying more
+        history for the affected ticker(s), adjusting the requested lookback, or excluding the
+        affected ticker(s) -- and resubmit the run.
+      {%- else %}
+        To proceed: resolve the issue named above and resubmit the run.
+      {%- endif -%}
+    </p>
+  {%- endif %}
+</div>
