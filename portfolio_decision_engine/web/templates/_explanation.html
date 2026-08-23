@@ -1,0 +1,61 @@
+{#
+  BUILD_BACKLOG.md ticket 6.6 -- the written explanation.
+
+  MVP_SPEC.md §4 S2's own third element (read directly this session):
+  "Written explanation -- the deterministic, ordered statements of what
+  the run found and what it recommends. Placed high on the page
+  deliberately: it is what the 60-second test measures." This partial
+  renders exactly that list, positioned immediately after the data &
+  provenance ribbon (S2's own element 2) and before the comparison
+  (S2's own element 4) -- per S2's own top-to-bottom ordering, and
+  deliberately BEFORE the run's numeric detail, matching S2's own
+  "placed high" instruction literally: this is the third element on the
+  page, not buried below the tables it summarises.
+
+  TECH_SPEC.md §4 STAGE 8 EXPLAIN's own OUTPUT (read directly this
+  session): "Explanation (ordered statements, each tagged with the
+  template id and the values it used)." `domain/explanation.py`'s
+  `Statement` (read directly this session) carries exactly
+  `template_id`/`text`/`values`. This partial renders `text` as the
+  visible sentence and `template_id` alongside it (in a `<code>` tag) --
+  TECH_SPEC.md §4 STAGE 8's own design-decision note (read directly this
+  session) is explicit that determinism is meant to be "defensible in an
+  interview (you can state exactly why each sentence appeared)"; showing
+  the template id that produced each sentence is a direct, honest
+  expression of that same defensibility, not an invented decoration.
+
+  Context: `record` (pipeline.context.RunRecord), shared automatically
+  with this partial by Jinja's default include-context behaviour --
+  every value below is read directly off `record`, never re-derived.
+
+  --- Design: honest absence for a run that never reached EXPLAIN --------
+
+  `pipeline/context.py`'s `RunRecord.explanation` (read directly this
+  session) is `artifacts.explanation` -- `None` whenever STAGE 8 EXPLAIN
+  never ran (i.e. the run halted at or before STAGE 7 COMPARE). This
+  partial checks `record.explanation is none` and, when true, renders one
+  honest sentence naming the halting stage -- no statements, no
+  fabricated "the run found ..." text in its place, mirroring
+  `_provenance_ribbon.html`'s (ticket 6.5) own established honest-absence
+  pattern for `record.provenance.semantic is none`.
+#}
+<div class="explanation">
+  <h2>What this run found</h2>
+
+  {% if record.explanation is none -%}
+    <p class="explanation__absent">
+      No explanation was produced
+      {%- if record.terminal_status.halted_at %} -- the run halted at {{ record.terminal_status.halted_at.value }},
+      before STAGE 8 EXPLAIN could run{% endif -%}.
+    </p>
+  {%- else -%}
+    <ol class="explanation__statements">
+      {% for statement in record.explanation.statements -%}
+        <li class="explanation__statement">
+          {{ statement.text }}
+          <code class="explanation__template-id">{{ statement.template_id }}</code>
+        </li>
+      {% endfor -%}
+    </ol>
+  {%- endif %}
+</div>

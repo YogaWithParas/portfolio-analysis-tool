@@ -920,6 +920,24 @@ def _stage_compare(
         )
     except TurnoverRangeError as exc:
         return StageResult.fail(StageName.COMPARE, f"turnover outside [0, 1]: {exc}")
+    except RiskContributionReconciliationError as exc:
+        # Defensive backstop, mirroring ANALYZE's own identical guard
+        # (`_stage_analyze`, above) -- `compare_portfolios` (BUILD_BACKLOG.md
+        # ticket 6.6) now computes each side's own component risk
+        # contribution via the same already-reviewed
+        # marginal_risk_contribution/component_risk_contribution functions
+        # ANALYZE calls, so this should not fire in practice given ANALYZE
+        # and OPTIMIZE already validated the current/proposed weights
+        # respectively -- checked anyway, per TECH_SPEC.md §9.
+        return StageResult.fail(
+            StageName.COMPARE,
+            f"component risk contributions do not sum to total volatility: {exc}",
+        )
+    except PortfolioMetricError as exc:
+        # Defensive backstop -- see the RiskContributionReconciliationError
+        # branch immediately above for why this should not fire in
+        # practice.
+        return StageResult.fail(StageName.COMPARE, f"portfolio metric is invalid: {exc}")
 
     try:
         verify_solution(proposed, context.mandate)

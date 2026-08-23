@@ -33,6 +33,24 @@ that COMPARE's own signature cannot be misused — is `pipeline/stages.py`'s
 own job (`_stage_compare`'s explicit `is` identity check against
 recorded per-stage object references). See that module's docstring.
 
+--- Design: BUILD_BACKLOG.md ticket 6.6's additive risk-contribution work --
+
+`ComparisonResult.current_risk_contribution`/`.proposed_risk_contribution`
+(below) close a gap MVP_SPEC.md §4 S2's own result-view element 4 names
+but ticket 4.3/4.9 never built: "risk contribution vs weight for each
+holding" for BOTH current and proposed portfolios (STAGE 4 ANALYZE, by
+contrast, only ever computed the current side's component risk
+contribution, on `RunArtifacts.current_component_risk`). Computed here,
+in `compare_portfolios`, by calling the SAME already-reviewed
+`domain/analytics.py` functions STAGE 4 ANALYZE itself calls
+(`marginal_risk_contribution`/`component_risk_contribution`) once per
+side, against the identical `sigma` object this function already takes
+as its one `sigma` parameter and the `current_volatility`/
+`proposed_volatility` this function already computes just above --
+never a second, independently-computed Sigma or volatility. This is
+additive only: no existing field, no existing parameter, and no
+existing call is changed by it.
+
 --- Design: `ConventionMismatch` -----------------------------------------
 
 TECH_SPEC.md §9 names `ConventionMismatch` as one of five typed domain
@@ -56,13 +74,16 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from portfolio_decision_engine.domain.analytics import (
+    ComponentRiskContribution,
     ConcentrationMetrics,
     CovarianceMatrix,
     ExpectedReturns,
     PortfolioExpectedReturn,
     PortfolioSharpeRatio,
     PortfolioVolatility,
+    component_risk_contribution,
     concentration_metrics,
+    marginal_risk_contribution,
     portfolio_expected_return,
     portfolio_volatility,
     sharpe_ratio,
@@ -179,6 +200,15 @@ class ComparisonResult:
     Every `*_expected_return`/`*_volatility`/`*_sharpe`/`*_concentration`
     field is computed from the SAME `mu`/`sigma` objects — see this
     module's docstring, "Design: AC-7 ... enforced structurally".
+
+    `current_risk_contribution`/`proposed_risk_contribution` (BUILD_
+    BACKLOG.md ticket 6.6 — see this module's docstring, "Design: ticket
+    6.6's additive risk-contribution work") are each a ticker-labelled
+    `ComponentRiskContribution` — component_i = w_i * MCR_i — for the
+    current and proposed portfolio respectively, each individually
+    satisfying AC-5 (component contributions reconcile to that side's
+    own `*_volatility.value`), both derived from the same `sigma` this
+    result's other fields already share.
     """
 
     current_expected_return: PortfolioExpectedReturn
@@ -189,6 +219,8 @@ class ComparisonResult:
     proposed_sharpe: PortfolioSharpeRatio
     current_concentration: ConcentrationMetrics
     proposed_concentration: ConcentrationMetrics
+    current_risk_contribution: ComponentRiskContribution
+    proposed_risk_contribution: ComponentRiskContribution
     trade_list: TradeList
     delta_expected_return: float
     delta_volatility: float
@@ -207,9 +239,12 @@ def compare_portfolios(
 
     Reuses `domain/analytics.py`'s already-reviewed
     `portfolio_expected_return`/`portfolio_volatility`/`sharpe_ratio`/
-    `concentration_metrics` — called once per side, with the identical
-    `mu`/`sigma` objects both times (see this module's docstring). Raises
-    `UniverseMismatch` if either side's ticker labels do not match
+    `concentration_metrics`/`marginal_risk_contribution`/
+    `component_risk_contribution` — called once per side, with the
+    identical `mu`/`sigma` objects both times (see this module's
+    docstring), and (for the two risk-contribution calls) against each
+    side's own already-computed `*_volatility`, never a recomputed one.
+    Raises `UniverseMismatch` if either side's ticker labels do not match
     `mu`/`sigma`'s (via those functions' own existing validation) or if
     `current`/`proposed` do not share a universe (via `build_trade_list`).
     Raises `PortfolioMetricError`/`RiskContributionReconciliationError`
@@ -223,6 +258,16 @@ def compare_portfolios(
     proposed_sharpe = sharpe_ratio(proposed_expected_return, proposed_volatility, risk_free_rate)
     current_concentration = concentration_metrics(current)
     proposed_concentration = concentration_metrics(proposed)
+
+    current_marginal = marginal_risk_contribution(current, sigma, current_volatility)
+    current_risk_contribution = component_risk_contribution(
+        current, current_marginal, current_volatility
+    )
+    proposed_marginal = marginal_risk_contribution(proposed, sigma, proposed_volatility)
+    proposed_risk_contribution = component_risk_contribution(
+        proposed, proposed_marginal, proposed_volatility
+    )
+
     trade_list = build_trade_list(current, proposed)
 
     return ComparisonResult(
@@ -234,6 +279,8 @@ def compare_portfolios(
         proposed_sharpe=proposed_sharpe,
         current_concentration=current_concentration,
         proposed_concentration=proposed_concentration,
+        current_risk_contribution=current_risk_contribution,
+        proposed_risk_contribution=proposed_risk_contribution,
         trade_list=trade_list,
         delta_expected_return=proposed_expected_return.value - current_expected_return.value,
         delta_volatility=proposed_volatility.value - current_volatility.value,

@@ -1,0 +1,147 @@
+{#
+  BUILD_BACKLOG.md ticket 6.6 -- current vs. proposed.
+
+  MVP_SPEC.md §4 S2's own fourth element (read directly this session):
+  "Current vs proposed -- side-by-side weights, expected return,
+  volatility, Sharpe, effective N, and risk contribution vs weight for
+  each holding." This partial renders exactly that, positioned
+  immediately after the written explanation (S2's own element 3) and
+  before the trade list (S2's own element 5) -- per S2's own
+  top-to-bottom ordering.
+
+  Context: `record` (pipeline.context.RunRecord), shared automatically
+  with this partial by Jinja's default include-context behaviour. Every
+  value below is read directly off `record.results.comparison`
+  (`domain.comparison.ComparisonResult`, STAGE 7 COMPARE's own OUTPUT) --
+  never re-derived or independently recomputed, except for one disclosed
+  presentational ratio (see "Design: risk share" below).
+
+  --- Design: AC-9 -- every number carries its convention label ----------
+
+  `domain/analytics.py`'s `PortfolioExpectedReturn`/`PortfolioVolatility`/
+  `PortfolioSharpeRatio` each carry a `.convention` class attribute (read
+  directly this session) -- `RET_ARITH_ANN`/`VOL_ANN`/`SHARPE` resp. --
+  and this partial labels each metric with `.convention.id` directly off
+  the real object, never a hardcoded string that could drift from
+  `domain/conventions.py`'s own register.
+
+  `ConcentrationMetrics.effective_n` and
+  `ComponentRiskContribution`/per-holding weight have NO entry in
+  TECH_SPEC.md §2's conventions register (verified directly against
+  `domain/conventions.py` and `domain/analytics.py`'s own docstrings this
+  session: "risk contribution has no entry of its own in conventions.py's
+  ... register" / "concentration has no entry of its own ... either").
+  AC-9 ("every number displayed carries its convention label") is
+  satisfied for these honestly rather than by inventing a convention that
+  does not exist: every such column is explicitly labelled "(no register
+  convention)" in its own header -- a genuine, disclosed label stating
+  the true fact that none exists, never a blank cell and never a
+  fabricated one, mirroring this codebase's established "honest absence,
+  not fabrication" discipline (e.g. `pipeline/context.py`'s own
+  design notes on `RunRecord`).
+
+  --- Design: risk share (contribution as a % of total risk) -------------
+
+  `pipeline/stages.py`'s `_stage_analyze` (read directly this session)
+  already computes exactly this ratio for the single top risk
+  contributor -- `top_risk_share = component[top_ticker] /
+  volatility.value` -- and STAGE 4 ANALYZE's own OUTPUT row lists "risk
+  contribution" as a metric in its own right. This partial applies the
+  IDENTICAL formula (contribution / that side's own already-computed
+  volatility), per holding, for both sides, purely as a display
+  computation over two already-computed numbers already carried on
+  `record` -- not a new domain calculation, no new Sigma, no recomputed
+  volatility. Labelled "(no register convention)" alongside weight and
+  raw risk contribution, for the same reason given above.
+
+  --- Design: honest absence when COMPARE never ran ----------------------
+
+  `pipeline/context.py`'s `RunResults.comparison` (read directly this
+  session) is `artifacts.comparison_result` -- `None` whenever STAGE 7
+  COMPARE never completed. This partial checks
+  `record.results.comparison is none` and, when true, renders one honest
+  sentence naming the halting stage -- no metrics table, no per-holding
+  table, no fabricated weights or contributions in their place.
+#}
+<div class="comparison">
+  <h2>Current vs. proposed</h2>
+
+  {% if record.results.comparison is none -%}
+    <p class="comparison__absent">
+      No comparison was produced
+      {%- if record.terminal_status.halted_at %} -- the run halted at {{ record.terminal_status.halted_at.value }},
+      before STAGE 7 COMPARE could run{% endif -%}.
+    </p>
+  {%- else -%}
+    {% set comparison = record.results.comparison -%}
+
+    <h3>Portfolio-level metrics</h3>
+    <table class="comparison__metrics">
+      <thead>
+        <tr>
+          <th>Metric</th>
+          <th>Current</th>
+          <th>Proposed</th>
+          <th>Delta</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Expected return ({{ comparison.current_expected_return.convention.id }})</td>
+          <td>{{ "%.2f"|format(comparison.current_expected_return.value * 100) }}%</td>
+          <td>{{ "%.2f"|format(comparison.proposed_expected_return.value * 100) }}%</td>
+          <td>{{ "%+.2f"|format(comparison.delta_expected_return * 100) }}%</td>
+        </tr>
+        <tr>
+          <td>Volatility ({{ comparison.current_volatility.convention.id }})</td>
+          <td>{{ "%.2f"|format(comparison.current_volatility.value * 100) }}%</td>
+          <td>{{ "%.2f"|format(comparison.proposed_volatility.value * 100) }}%</td>
+          <td>{{ "%+.2f"|format(comparison.delta_volatility * 100) }}%</td>
+        </tr>
+        <tr>
+          <td>
+            Sharpe ({{ comparison.current_sharpe.convention.id }}; risk-free rate
+            {{ "%.2f"|format(comparison.current_sharpe.risk_free_rate * 100) }}%)
+          </td>
+          <td>{{ "%.2f"|format(comparison.current_sharpe.value) }}</td>
+          <td>{{ "%.2f"|format(comparison.proposed_sharpe.value) }}</td>
+          <td>{{ "%+.2f"|format(comparison.delta_sharpe) }}</td>
+        </tr>
+        <tr>
+          <td>Effective N (no register convention)</td>
+          <td>{{ "%.2f"|format(comparison.current_concentration.effective_n) }}</td>
+          <td>{{ "%.2f"|format(comparison.proposed_concentration.effective_n) }}</td>
+          <td>{{ "%+.2f"|format(comparison.delta_effective_n) }}</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h3>Risk contribution vs. weight, per holding</h3>
+    <table class="comparison__holdings">
+      <thead>
+        <tr>
+          <th>Ticker</th>
+          <th>Current weight (no register convention)</th>
+          <th>Current risk share (no register convention)</th>
+          <th>Proposed weight (no register convention)</th>
+          <th>Proposed risk share (no register convention)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for trade in comparison.trade_list.trades -%}
+          {% set current_contribution = comparison.current_risk_contribution[trade.ticker] -%}
+          {% set proposed_contribution = comparison.proposed_risk_contribution[trade.ticker] -%}
+          {% set current_risk_share = current_contribution / comparison.current_volatility.value -%}
+          {% set proposed_risk_share = proposed_contribution / comparison.proposed_volatility.value -%}
+          <tr>
+            <td>{{ trade.ticker }}</td>
+            <td>{{ "%.2f"|format(trade.current_weight * 100) }}%</td>
+            <td>{{ "%.2f"|format(current_risk_share * 100) }}%</td>
+            <td>{{ "%.2f"|format(trade.proposed_weight * 100) }}%</td>
+            <td>{{ "%.2f"|format(proposed_risk_share * 100) }}%</td>
+          </tr>
+        {% endfor -%}
+      </tbody>
+    </table>
+  {%- endif %}
+</div>

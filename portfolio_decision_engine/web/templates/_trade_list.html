@@ -1,0 +1,90 @@
+{#
+  BUILD_BACKLOG.md ticket 6.6 -- trade list and turnover.
+
+  MVP_SPEC.md §4 S2's own fifth element (read directly this session):
+  "Trade list and turnover -- the trades required, one-way turnover, and
+  (MVP B) estimated transaction cost." This partial renders exactly the
+  MVP A slice of that (trade list, one-way turnover), positioned
+  immediately after the current-vs-proposed comparison (S2's own element
+  4) and before the mandate compliance table (S2's own element 6) -- per
+  S2's own top-to-bottom ordering. Estimated transaction cost is
+  explicitly out of MVP A scope (MVP_SPEC.md §2's own scope table: cost
+  model is MVP B) -- see "Design: honest MVP B disclosure" below for how
+  this partial discloses that rather than silently omitting it.
+
+  Context: `record` (pipeline.context.RunRecord). Every value below is
+  read directly off `record.results.comparison.trade_list`
+  (`domain.comparison.TradeList`, STAGE 7 COMPARE's own OUTPUT) -- never
+  re-derived or independently recomputed.
+
+  --- Design: AC-9 -- every number carries its convention label ----------
+
+  `domain/comparison.py`'s `TradeList` (read directly this session)
+  carries a `.convention` class attribute -- `TURNOVER_ONE_WAY` -- and
+  this partial labels turnover with `.convention.id` directly off the
+  real object. Per-trade weights/deltas have no register entry (the same
+  fact `_comparison.html`, ticket 6.6, already discloses for weights) --
+  labelled "(no register convention)" in the table header, never a blank
+  or fabricated label, mirroring this codebase's "honest absence, not
+  fabrication" discipline.
+
+  --- Design: honest MVP B disclosure -------------------------------------
+
+  No transaction-cost model exists anywhere in this codebase yet
+  (`domain/comparison.py`'s own module docstring, read directly this
+  session, names estimated transaction cost as future MVP B scope this
+  ticket does not build). This partial states that plainly, once, rather
+  than fabricating a cost figure or silently omitting any mention of it.
+
+  --- Design: honest absence when COMPARE never ran ----------------------
+
+  Mirrors `_comparison.html`'s (ticket 6.6) own identical check:
+  `record.results.comparison is none` whenever STAGE 7 COMPARE never
+  completed -- one honest sentence naming the halting stage, no trade
+  table, no fabricated turnover figure in its place.
+#}
+<div class="trade-list">
+  <h2>Trades required</h2>
+
+  {% if record.results.comparison is none -%}
+    <p class="trade-list__absent">
+      No trade list was produced
+      {%- if record.terminal_status.halted_at %} -- the run halted at {{ record.terminal_status.halted_at.value }},
+      before STAGE 7 COMPARE could run{% endif -%}.
+    </p>
+  {%- else -%}
+    {% set trade_list = record.results.comparison.trade_list -%}
+
+    <p class="trade-list__turnover">
+      One-way turnover ({{ trade_list.convention.id }}):
+      <strong>{{ "%.2f"|format(trade_list.turnover * 100) }}%</strong>
+    </p>
+    <p class="trade-list__cost-note">
+      Estimated transaction cost is not computed by this run -- a
+      transaction-cost model is MVP B scope, not yet built.
+    </p>
+
+    <table class="trade-list__trades">
+      <thead>
+        <tr>
+          <th>Ticker</th>
+          <th>Direction</th>
+          <th>Current weight (no register convention)</th>
+          <th>Proposed weight (no register convention)</th>
+          <th>Delta weight (no register convention)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for trade in trade_list.trades -%}
+          <tr>
+            <td>{{ trade.ticker }}</td>
+            <td>{{ trade.direction }}</td>
+            <td>{{ "%.2f"|format(trade.current_weight * 100) }}%</td>
+            <td>{{ "%.2f"|format(trade.proposed_weight * 100) }}%</td>
+            <td>{{ "%+.2f"|format(trade.delta_weight * 100) }}%</td>
+          </tr>
+        {% endfor -%}
+      </tbody>
+    </table>
+  {%- endif %}
+</div>

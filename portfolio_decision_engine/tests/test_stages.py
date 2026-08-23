@@ -42,6 +42,8 @@ from portfolio_decision_engine.adapters.fixtures import (
 from portfolio_decision_engine.domain.analytics import (
     CovarianceMatrix,
     ExpectedReturns,
+    PortfolioMetricError,
+    RiskContributionReconciliationError,
 )
 from portfolio_decision_engine.domain.comparison import TurnoverRangeError
 from portfolio_decision_engine.domain.conventions import PRICE_ADJ
@@ -985,6 +987,42 @@ def test_compare_converts_turnover_range_error(monkeypatch: pytest.MonkeyPatch) 
     assert "turnover" in result.summary
 
 
+def test_compare_converts_risk_contribution_reconciliation_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defensive backstop for `compare_portfolios`'s ticket-6.6 risk-contribution calls --
+    mirrors `test_analyze_converts_risk_contribution_reconciliation_error`'s own
+    established monkeypatch pattern, proven here for COMPARE instead of ANALYZE."""
+    context, artifacts = _optimized_artifacts()
+
+    def _raise(*args: object, **kwargs: object) -> None:
+        raise RiskContributionReconciliationError("forced for test")
+
+    monkeypatch.setattr(stages_module, "compare_portfolios", _raise)
+
+    result = stages_module._stage_compare(context, artifacts, 0.02)
+
+    assert result.status is StageStatus.FAIL
+    assert "sum to total volatility" in result.summary
+
+
+def test_compare_converts_portfolio_metric_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defensive backstop for `compare_portfolios`'s ticket-6.6 risk-contribution calls --
+    the `PortfolioMetricError` sibling of the reconciliation-error backstop immediately
+    above."""
+    context, artifacts = _optimized_artifacts()
+
+    def _raise(*args: object, **kwargs: object) -> None:
+        raise PortfolioMetricError("forced for test")
+
+    monkeypatch.setattr(stages_module, "compare_portfolios", _raise)
+
+    result = stages_module._stage_compare(context, artifacts, 0.02)
+
+    assert result.status is StageStatus.FAIL
+    assert "portfolio metric" in result.summary
+
+
 def test_compare_converts_post_solve_constraint_violation_from_verify_solution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1105,6 +1143,19 @@ def test_compare_passes_and_records_the_comparison_result() -> None:
     assert artifacts.comparison_result is not None
     assert artifacts.proposed_compliance_report is not None
     assert 0.0 <= artifacts.comparison_result.trade_list.turnover <= 1.0
+
+    # BUILD_BACKLOG.md ticket 6.6 -- both sides' component risk
+    # contribution are genuinely populated and each independently
+    # reconciles to that side's own total volatility (AC-5).
+    comparison = artifacts.comparison_result
+    assert set(comparison.current_risk_contribution.tickers) == set(context.portfolio.tickers)
+    assert set(comparison.proposed_risk_contribution.tickers) == set(context.portfolio.tickers)
+    assert sum(comparison.current_risk_contribution.values()) == pytest.approx(
+        comparison.current_volatility.value, abs=1e-9
+    )
+    assert sum(comparison.proposed_risk_contribution.values()) == pytest.approx(
+        comparison.proposed_volatility.value, abs=1e-9
+    )
 
 
 # =============================================================================

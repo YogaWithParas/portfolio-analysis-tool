@@ -258,6 +258,110 @@ def test_compare_portfolios_before_after_analytics_are_genuinely_computed_and_di
 
 
 # =============================================================================
+# 2b. BUILD_BACKLOG.md ticket 6.6's additive risk-contribution work --
+#     current_risk_contribution/proposed_risk_contribution, hand-verified
+#     against the identical AAPL/MSFT scenario immediately above (same
+#     mu/sigma/current/proposed), independently `fractions.Fraction`-derived,
+#     never by calling the implementation under test.
+# =============================================================================
+
+
+def test_compare_portfolios_risk_contribution_matches_hand_computed_reference_for_both_sides() -> (
+    None
+):
+    """Component risk contribution component_i = w_i * (Sigma . w)_i / sigma, for both sides.
+
+    Reuses this module's own AAPL/MSFT scenario immediately above
+    (current=(0.8, 0.2), proposed=(0.5, 0.5); Sigma: AAPL var=1/25, MSFT
+    var=1/100, cov=3/500) and its own already-verified exact `Fraction`
+    values for `(Sigma . w)` and variance, extended one step further to
+    the per-ticker component risk contribution:
+
+    current: (Sigma.w)_AAPL = 83/2500, (Sigma.w)_MSFT = 17/2500
+        component_AAPL = 0.8 * (83/2500) / sigma_current = (332/12500) / sigma_current
+        component_MSFT = 0.2 * (17/2500) / sigma_current = (17/12500)  / sigma_current
+        sum == variance/sigma_current == sigma_current (AC-5, by construction)
+
+    proposed: (Sigma.w)_AAPL = 23/1000, (Sigma.w)_MSFT = 8/1000
+        component_AAPL = 0.5 * (23/1000) / sigma_proposed = (23/2000) / sigma_proposed
+        component_MSFT = 0.5 * (8/1000)  / sigma_proposed = (8/2000)  / sigma_proposed
+        sum == sigma_proposed (AC-5)
+    """
+    current = Weights({"AAPL": 0.8, "MSFT": 0.2})
+    proposed = Weights({"AAPL": 0.5, "MSFT": 0.5})
+    mu = _analytics_mu()
+    sigma = _analytics_sigma()
+    risk_free_rate = 0.02
+
+    sigma_w_current_aapl = Fraction(83, 2500)
+    sigma_w_current_msft = Fraction(17, 2500)
+    sigma_w_proposed_aapl = Fraction(23, 1000)
+    sigma_w_proposed_msft = Fraction(8, 1000)
+
+    # Sanity-check these hand-derived (Sigma . w) entries the same way this
+    # module's own before/after-analytics test already sanity-checks the
+    # variance they roll up into.
+    assert Fraction(1, 25) * Fraction(4, 5) + Fraction(3, 500) * Fraction(1, 5) == (
+        sigma_w_current_aapl
+    )
+    assert Fraction(3, 500) * Fraction(4, 5) + Fraction(1, 100) * Fraction(1, 5) == (
+        sigma_w_current_msft
+    )
+    assert Fraction(1, 25) * Fraction(1, 2) + Fraction(3, 500) * Fraction(1, 2) == (
+        sigma_w_proposed_aapl
+    )
+    assert Fraction(3, 500) * Fraction(1, 2) + Fraction(1, 100) * Fraction(1, 2) == (
+        sigma_w_proposed_msft
+    )
+
+    reference_current_volatility = math.sqrt(float(Fraction(349, 12500)))
+    reference_proposed_volatility = math.sqrt(float(Fraction(31, 2000)))
+
+    reference_current_component_aapl = (
+        float(Fraction(4, 5) * sigma_w_current_aapl) / reference_current_volatility
+    )
+    reference_current_component_msft = (
+        float(Fraction(1, 5) * sigma_w_current_msft) / reference_current_volatility
+    )
+    reference_proposed_component_aapl = (
+        float(Fraction(1, 2) * sigma_w_proposed_aapl) / reference_proposed_volatility
+    )
+    reference_proposed_component_msft = (
+        float(Fraction(1, 2) * sigma_w_proposed_msft) / reference_proposed_volatility
+    )
+
+    result = compare_portfolios(current, proposed, mu, sigma, risk_free_rate)
+
+    assert result.current_risk_contribution["AAPL"] == pytest.approx(
+        reference_current_component_aapl, abs=1e-9
+    )
+    assert result.current_risk_contribution["MSFT"] == pytest.approx(
+        reference_current_component_msft, abs=1e-9
+    )
+    assert result.proposed_risk_contribution["AAPL"] == pytest.approx(
+        reference_proposed_component_aapl, abs=1e-9
+    )
+    assert result.proposed_risk_contribution["MSFT"] == pytest.approx(
+        reference_proposed_component_msft, abs=1e-9
+    )
+
+    # AC-5, both sides: component risk contributions sum to that side's
+    # own total portfolio volatility.
+    assert sum(result.current_risk_contribution.values()) == pytest.approx(
+        result.current_volatility.value, abs=1e-9
+    )
+    assert sum(result.proposed_risk_contribution.values()) == pytest.approx(
+        result.proposed_volatility.value, abs=1e-9
+    )
+
+    # Genuinely two different objects/portfolios -- proposed is not a copy
+    # of current's own risk contribution.
+    assert result.current_risk_contribution["AAPL"] != pytest.approx(
+        result.proposed_risk_contribution["AAPL"]
+    )
+
+
+# =============================================================================
 # 3. Proposed compliance -- a genuine, independent ComplianceReport for
 #    OPTIMIZE's *proposed* weights, not a copy of CHECK_MANDATE's
 #    current-portfolio report. Against the real committed fixture panel,

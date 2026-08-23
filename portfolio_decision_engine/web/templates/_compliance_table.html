@@ -1,0 +1,135 @@
+{#
+  BUILD_BACKLOG.md ticket 6.6 -- mandate compliance, current and proposed.
+
+  MVP_SPEC.md §4 S2's own sixth element (read directly this session):
+  "Mandate compliance -- every rule, its limit, the measured value, and
+  PASS/BREACH, for both current and proposed." This partial renders
+  exactly that, positioned immediately after the trade list (S2's own
+  element 5) -- per S2's own top-to-bottom ordering, and is this
+  ticket's own contribution toward Application Ready gate criterion 7
+  (BUILD_BACKLOG.md, read directly this session): "Mandate compliance
+  table renders for both current and proposed."
+
+  Context: `record` (pipeline.context.RunRecord). Every value below is
+  read directly off `record.results.current_compliance` /
+  `record.results.proposed_compliance`
+  (`domain.mandate.ComplianceReport`, STAGE 5 CHECK_MANDATE's and STAGE 7
+  COMPARE's own OUTPUTs, respectively) -- never re-derived.
+
+  --- Design: AC-9 -- every number carries its convention label ----------
+
+  `domain/mandate.py`'s `RuleEvaluation`/`MandateRule` (read directly
+  this session) carry no `.convention` attribute of any kind -- position
+  bounds are configured fractions from `config/mandates.yaml`, not a
+  TECH_SPEC.md §2 conventions-register entry. Every measured-value/limit
+  column is therefore explicitly labelled "(no register convention)" in
+  its own header, for the identical reason and using the identical
+  disclosure wording `_comparison.html`/`_trade_list.html` (ticket 6.6)
+  already use for weights and trade deltas -- an honest, genuine label
+  stating that none exists, never a blank cell.
+
+  --- Design: two independently-absent subsections ------------------------
+
+  `pipeline/context.py`'s `RunResults` docstring (read directly this
+  session): "Every field is None independently, whichever upstream stage
+  ... did not run or did not complete ... e.g. current_compliance may be
+  populated by STAGE 5 CHECK_MANDATE even though the run later halted at
+  STAGE 6 OPTIMIZE, leaving proposed_weights/comparison None." This
+  partial therefore checks `current_compliance`/`proposed_compliance`
+  independently, each rendering its own honest absence sentence when
+  `none` -- current compliance can be genuinely present while proposed
+  compliance is genuinely absent, and this partial never conflates the
+  two into one shared absence check.
+
+  --- Design: measured value rendering for wildcard rules ------------------
+
+  `RuleEvaluation.measured_value` (read directly this session) is
+  `{ticker: measured weight}` for every ticker that rule evaluated -- one
+  entry for a specific-ticker rule, one per ticker in the universe for a
+  wildcard rule ("never omits a ticker the rule actually evaluated").
+  This partial lists every entry, sorted by ticker, rather than
+  collapsing a wildcard rule's many measured values down to only the
+  worst offender -- mirroring that same "never silently drop" discipline
+  the type's own docstring states.
+#}
+<div class="compliance">
+  <h2>Mandate compliance</h2>
+
+  <h3>Current portfolio</h3>
+  {% if record.results.current_compliance is none -%}
+    <p class="compliance__absent">
+      No current-portfolio compliance report was produced
+      {%- if record.terminal_status.halted_at %} -- the run halted at {{ record.terminal_status.halted_at.value }},
+      before STAGE 5 CHECK_MANDATE could run{% endif -%}.
+    </p>
+  {%- else -%}
+    {% set current_compliance = record.results.current_compliance -%}
+    <p class="compliance__summary">
+      Mandate {{ current_compliance.mandate_id }} (rule digest {{ current_compliance.rule_digest }}):
+      {{ current_compliance.breach_count }} of {{ current_compliance.evaluations | length }} rule(s) breached.
+    </p>
+    <table class="compliance__table">
+      <thead>
+        <tr>
+          <th>Rule</th>
+          <th>Limit (no register convention)</th>
+          <th>Status</th>
+          <th>Measured value(s) (no register convention)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for evaluation in current_compliance.evaluations -%}
+          <tr>
+            <td>{{ evaluation.rule_id }}</td>
+            <td>{{ "%.2f"|format(evaluation.limit * 100) }}%</td>
+            <td>{{ evaluation.status.value }}</td>
+            <td>
+              {% for ticker in evaluation.measured_value.keys() | sort -%}
+                {{ ticker }}: {{ "%.2f"|format(evaluation.measured_value[ticker] * 100) }}%{% if not loop.last %}, {% endif -%}
+              {% endfor -%}
+            </td>
+          </tr>
+        {% endfor -%}
+      </tbody>
+    </table>
+  {%- endif %}
+
+  <h3>Proposed portfolio</h3>
+  {% if record.results.proposed_compliance is none -%}
+    <p class="compliance__absent">
+      No proposed-portfolio compliance report was produced
+      {%- if record.terminal_status.halted_at %} -- the run halted at {{ record.terminal_status.halted_at.value }},
+      before STAGE 7 COMPARE could run{% endif -%}.
+    </p>
+  {%- else -%}
+    {% set proposed_compliance = record.results.proposed_compliance -%}
+    <p class="compliance__summary">
+      Mandate {{ proposed_compliance.mandate_id }} (rule digest {{ proposed_compliance.rule_digest }}):
+      {{ proposed_compliance.breach_count }} of {{ proposed_compliance.evaluations | length }} rule(s) breached.
+    </p>
+    <table class="compliance__table">
+      <thead>
+        <tr>
+          <th>Rule</th>
+          <th>Limit (no register convention)</th>
+          <th>Status</th>
+          <th>Measured value(s) (no register convention)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for evaluation in proposed_compliance.evaluations -%}
+          <tr>
+            <td>{{ evaluation.rule_id }}</td>
+            <td>{{ "%.2f"|format(evaluation.limit * 100) }}%</td>
+            <td>{{ evaluation.status.value }}</td>
+            <td>
+              {% for ticker in evaluation.measured_value.keys() | sort -%}
+                {{ ticker }}: {{ "%.2f"|format(evaluation.measured_value[ticker] * 100) }}%{% if not loop.last %}, {% endif -%}
+              {% endfor -%}
+            </td>
+          </tr>
+        {% endfor -%}
+      </tbody>
+    </table>
+  {%- endif %}
+</div>

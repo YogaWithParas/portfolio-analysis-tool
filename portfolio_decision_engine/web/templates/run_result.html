@@ -29,6 +29,21 @@
   -->
   {% include "_provenance_ribbon.html" %}
 
+  <!--
+    BUILD_BACKLOG.md ticket 6.6 -- result-view elements 3-6
+    (MVP_SPEC.md §4 S2's own top-to-bottom ordering, read directly this
+    session): written explanation (placed high, per S2's own
+    instruction), current-vs-proposed comparison including risk
+    contribution vs weight, trade list and turnover, and mandate
+    compliance for both current and proposed. Elements 7-10 (Efficient
+    Frontier, historical stress, assumptions & limitations, run record)
+    are later tickets' scope and are not included here.
+  -->
+  {% include "_explanation.html" %}
+  {% include "_comparison.html" %}
+  {% include "_trade_list.html" %}
+  {% include "_compliance_table.html" %}
+
   <p>
     Permanent link to this run:
     <a href="/runs/{{ record.identity.execution_id }}">/runs/{{ record.identity.execution_id }}</a>
