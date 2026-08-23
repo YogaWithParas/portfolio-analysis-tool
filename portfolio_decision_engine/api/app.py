@@ -219,10 +219,43 @@ session's own direct reading of `domain/optimizer.py`, `pipeline/identity.py`
 and TECH_SPEC.md §§5-6) for the optimizer, the cost model and the
 identity model — categories with no single existing runtime object to
 thread through unmodified.
+
+--- Ticket 6.10 (`GET /about`) -----------------------------------------------
+
+TECH_SPEC.md §10's own API surface table (read directly this session)
+names `GET /about` — "V1 → V2 writeup" — as a Scope A route. MVP_SPEC.md
+§4 screen S5 (read directly this session): "What the first version got
+wrong, measured, and how this version makes each failure impossible.
+Sourced directly from `V1_AUDIT.md`." BUILD_BACKLOG.md ticket 6.10's own
+acceptance criterion, verbatim: "Names specific defects with measured
+magnitudes."
+
+`about_page`, below, is a static page requiring no run context — like
+`methodology_page` immediately above it, it never calls
+`run_full_pipeline`. `web/templates/about.html` names a curated set of
+V1's own defects (drawn from `research/V1_AUDIT.md`, read in full this
+session), each carrying the exact magnitude that file measured, and for
+each states the real, already-built, already-reviewed V2 mechanism that
+makes the same failure mode structurally impossible — never an
+aspirational claim about something not yet built.
+
+Two of `V1_AUDIT.md`'s own findings are genuinely live, checkable facts
+about *this* codebase rather than fixed prose (the "0 tests" and "47
+print() calls" findings, §0/§4.5/§4.6/§6.1) — `_count_test_suite` and
+`_count_runtime_print_calls`, below, read `tests/`, `domain/`,
+`pipeline/` and `adapters/` directly, via the same AST-based approach
+`tests/test_no_print_statements.py`'s own `find_print_calls` already
+uses as ticket 4.7's standing invariant (reimplemented narrowly here,
+rather than importing from the `tests/` package into production code,
+which no route in this module does anywhere else), so the counts this
+page discloses are read live from the real source tree on every request
+and cannot silently drift from what `pytest`/the invariant test would
+actually find.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 from datetime import date, timedelta
 from pathlib import Path
@@ -703,5 +736,95 @@ def methodology_page(request: Request) -> Any:
             "quality_thresholds": QualityThresholds(),
             "risk_free_rate": _DEFAULT_RISK_FREE_RATE,
             "limitations": DEFAULT_ASSUMPTIONS_AND_LIMITATIONS_NOTES,
+        },
+    )
+
+
+# --- Ticket 6.10 (`GET /about`) helpers -- see this module's docstring, ---
+# "Ticket 6.10", for why these read the real source tree live rather than
+# threading a hand-typed number into the template.
+
+_ABOUT_TESTS_DIR = Path(__file__).resolve().parent.parent / "tests"
+_ABOUT_PRINT_SCAN_ROOTS = (
+    Path(__file__).resolve().parent.parent / "domain",
+    Path(__file__).resolve().parent.parent / "pipeline",
+    Path(__file__).resolve().parent.parent / "adapters",
+)
+
+
+def _count_test_suite() -> tuple[int, int]:
+    """Return `(test_function_count, test_file_count)`, read live from `tests/`.
+
+    Walks every `test_*.py` file directly under `tests/` (mirroring
+    `pyproject.toml`'s own `[tool.pytest.ini_options]` `python_files =
+    ["test_*.py"]` pattern) and counts `ast.FunctionDef` nodes whose name
+    starts with `test_` -- an AST scan, not a substring/regex count, so a
+    function named inside a string literal or comment is never
+    miscounted. This directly contrasts, on the rendered page, with
+    `research/V1_AUDIT.md` §0's measured "0 tests" for V1.
+    """
+    if not _ABOUT_TESTS_DIR.is_dir():
+        return 0, 0
+    function_count = 0
+    file_count = 0
+    for py_file in sorted(_ABOUT_TESTS_DIR.glob("test_*.py")):
+        file_count += 1
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+                function_count += 1
+    return function_count, file_count
+
+
+def _count_runtime_print_calls() -> int:
+    """Count real `print(...)` calls under `domain/`, `pipeline/`, `adapters/`, read live.
+
+    The same AST-based mechanism `tests/test_no_print_statements.py`'s
+    `find_print_calls` already enforces as ticket 4.7's standing
+    invariant ("a grep for `print(` in `domain/`, `pipeline/`,
+    `adapters/` returns nothing") -- reimplemented narrowly here rather
+    than importing a `tests/`-package symbol into production code, which
+    no other route in this module does. Directly contrasts, on the
+    rendered page, with `research/V1_AUDIT.md` §4.5's measured 47
+    `print()` calls in V1.
+    """
+    count = 0
+    for root in _ABOUT_PRINT_SCAN_ROOTS:
+        if not root.is_dir():
+            continue
+        for py_file in sorted(root.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "print"
+                ):
+                    count += 1
+    return count
+
+
+@app.get("/about")
+def about_page(request: Request) -> Any:
+    """`GET /about` -- MVP_SPEC.md §4 screen S5, "About / V1 -> V2" (BUILD_BACKLOG.md
+    ticket 6.10). Acceptance criterion, verbatim: "Names specific defects with
+    measured magnitudes."
+
+    See this module's docstring, "Ticket 6.10", for the full design. Static
+    page, no run context -- like `methodology_page` above, this route never
+    calls `run_full_pipeline`. `test_function_count`/`test_file_count` and
+    `print_call_count` are read live from the real source tree via
+    `_count_test_suite`/`_count_runtime_print_calls` (above) on every
+    request, rather than a number typed once into the template that could
+    later drift from what the codebase actually contains.
+    """
+    test_function_count, test_file_count = _count_test_suite()
+    return templates.TemplateResponse(
+        request,
+        "about.html",
+        {
+            "test_function_count": test_function_count,
+            "test_file_count": test_file_count,
+            "print_call_count": _count_runtime_print_calls(),
         },
     )

@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Portfolio Decision Engine — About / V1 → V2</title>
+</head>
+<body>
+<!--
+  BUILD_BACKLOG.md ticket 6.10 -- the About / V1 -> V2 page.
+
+  MVP_SPEC.md §4 screen S5 (read directly this session): "What the first
+  version got wrong, measured, and how this version makes each failure
+  impossible. Sourced directly from `V1_AUDIT.md`." Acceptance criterion,
+  verbatim: "Names specific defects with measured magnitudes."
+
+  Every magnitude below was copy-verified this session against
+  `research/V1_AUDIT.md`'s own text (read in full) and is attributed to
+  the section it came from -- paraphrased rather than quoted, except
+  where noted. Every "how V2 prevents this" claim was independently
+  checked this session against the real, already-built, already-reviewed
+  V2 source it names -- never carried forward unverified from a prior
+  brief. `test_function_count`/`test_file_count`/`print_call_count` are
+  read live from the real source tree by `api/app.py`'s
+  `_count_test_suite`/`_count_runtime_print_calls` (see that module's
+  docstring), not typed into this template as a fixed number.
+
+  This page deliberately avoids the register `research/V1_AUDIT.md` §6.2
+  names as its own single highest-severity finding: V1's README
+  self-certified "Expert" and "production-ready" while shipping a dead
+  click handler and a Sharpe ratio mixing two return bases. No claim
+  below is stronger than what this session verified by reading the named
+  file directly.
+-->
+  <h1>About — V1 → V2</h1>
+  <p class="about__intro">
+    This project's first version, <code>portfolio-analysis-tool</code> at commit
+    <code>aa558ec</code>, was audited before any V2 code was written
+    (<code>research/V1_AUDIT.md</code>, preserved unmodified in this repository, tag
+    <code>v1-original</code>). The findings below are a curated subset of that audit —
+    not the full ~30-item catalogue — chosen because <code>research/V1_AUDIT.md</code>'s
+    own §0 executive summary names three of them as the dominant findings, and because
+    this project's own standing rule (<code>CLAUDE.md</code>) names silent asset loss as
+    "the project's defining behavioural commitment." Every figure below is the exact
+    magnitude the audit measured; every "how V2 prevents this" statement names a real
+    object or test in this codebase, not an aspiration.
+  </p>
+
+  <h2>1. Silent asset deletion</h2>
+  <p>
+    <strong>V1, measured (<code>V1_AUDIT.md</code> §3.1).</strong> V1's data-fetch layer
+    called <code>all_data.dropna(axis=1)</code> — dropping whole <em>columns</em>, i.e.
+    entire assets, whenever any single date was missing for any one of them. The audit's
+    own worked example: four requested tickers <code>A</code>, <code>B</code>,
+    <code>C</code>, <code>D</code> at weights <code>[0.40, 0.30, 0.20, 0.10]</code>, with
+    one missing price on one day for one ticker. The surviving panel held only
+    <code>A</code>, <code>B</code>, <code>D</code>; weights were silently renormalised to
+    <code>{'A': 0.500, 'B': 0.375, 'D': 0.125}</code>. Twenty percent of the portfolio's
+    weight vanished, and every remaining weight changed, from a single missing
+    observation — and the UI displayed the result labelled "Your Current Portfolio,"
+    with no indication anything had been dropped.
+  </p>
+  <p>
+    <strong>How V2 makes this structurally impossible.</strong> STAGE 2 VALIDATE's data
+    quality checks (<code>domain/quality.py</code>) never remove a ticker from the panel
+    they evaluate: every check either names an affected ticker explicitly in its own
+    <code>CheckResult.affected_tickers</code>, or records that ticker's own
+    <code>measured_value</code> entry as having passed — nothing about a ticker's
+    standing is ever left unstated or silently absent. Upstream of that, both concrete
+    price-provider adapters raise a named exception rather than continuing past a bad
+    ticker: <code>adapters/market_data.py</code>'s <code>YFinanceProvider</code> raises
+    <code>UnresolvableTickerError</code> for a ticker Yahoo Finance cannot resolve
+    (repairing V1's <code>print(...)</code> + <code>continue</code>) and
+    <code>DuplicateTickerRequestError</code> for a duplicate ticker in one request
+    (repairing V1's silent dict-overwrite), each naming the offending ticker in the
+    exception itself. <code>tests/test_invariant_no_silent_asset_loss.py</code> is a
+    dedicated sweep of ten tests across nine malformed-input/degraded-data scenarios,
+    proving this directly — including a scenario
+    reproducing V1's own regression shape (one missing observation for one ticker among
+    several) and a scenario mocking the real per-ticker
+    fetch-then-<code>pd.DataFrame(...)</code> assembly path
+    <code>YFinanceProvider.get_price_history</code> itself uses, showing a single
+    interior missing value survives as <code>NaN</code> at its correct date rather than
+    silently disappearing.
+  </p>
+
+  <h2>2. The portfolio-return methodology error and the Sharpe-ratio basis mismatch</h2>
+  <p>
+    <strong>V1, measured (<code>V1_AUDIT.md</code> §2.1).</strong> V1 computed portfolio
+    return as the weighted average of each asset's own CAGR
+    (<code>Σ wᵢ·CAGRᵢ</code>) — not the CAGR of any actual portfolio, because geometric
+    returns are not linear in weights. Against an independent, seeded reference
+    computation: V1 reported <strong>4.9897%</strong>, versus a true daily-rebalanced
+    CAGR of <strong>6.4704%</strong> (V1 <strong>1.48 percentage points too low</strong>)
+    and a true arithmetic annualised return of <strong>7.5926%</strong> (V1
+    <strong>2.60 percentage points too low</strong>). Separately, V1's Sharpe ratio
+    divided that same CAGR-basis return by a volatility figure derived from the
+    arithmetic-return covariance matrix — mixing two incompatible bases in one ratio —
+    with a hardcoded 3% risk-free rate carrying no source or date.
+  </p>
+  <p>
+    <strong>How V2 makes this structurally impossible.</strong>
+    <code>domain/conventions.py</code>'s <code>REGISTER</code> defines
+    <code>RET_ARITH_ANN</code>, whose own <code>where_used</code> field reads: "The only
+    convention permitted on the risk/return plane, and the optimizer's objective." Every
+    expected-return figure
+    plotted or optimised against uses this one convention, referenced by identity, never
+    re-derived at a second call site. A separate, explicitly backward-looking statistic,
+    <code>RET_CAGR_REALIZED</code>, is retained and correctly computed, but its own
+    <code>where_used</code> entry states plainly: "Backward-looking analytics table only.
+    Never plotted on the plane." <code>domain/analytics.py</code>'s
+    <code>sharpe_ratio</code> function takes an already-computed
+    <code>PortfolioExpectedReturn</code> and <code>PortfolioVolatility</code> as its
+    arguments — not raw weights, <code>mu</code> and <code>sigma</code> from which a
+    caller could derive a mismatched pair — so there is no call signature through which
+    the numerator and denominator could be built from two different bases. The
+    risk-free rate is a configured value threaded through the pipeline, disclosed on the
+    methodology page as the exact figure a given deployment is running with, rather than
+    a hardcoded literal inside the formula itself.
+  </p>
+
+  <h2>3. The portfolio-marker-vs-frontier comparability defect</h2>
+  <p>
+    <strong>V1, measured (<code>V1_AUDIT.md</code> §2.1).</strong> V1 plotted a
+    CAGR-basis portfolio marker against an arithmetic-basis frontier cloud on the same
+    axes — the same basis mismatch as above, made visible. On the audit's controlled test
+    portfolio, the marker's vertical displacement measured <strong>2.6029 percentage
+    points</strong>, which was <strong>78.3% of the frontier cloud's own plotted
+    y-range</strong> (a range of 5.4127%–8.7386%). The marker landed below the entire
+    sampled cloud purely as an artefact of the basis mismatch — inviting the user to
+    conclude their portfolio was worse than every alternative shown, for a reason that
+    had nothing to do with their portfolio.
+  </p>
+  <p>
+    <strong>How V2 makes this structurally impossible.</strong> Beyond the single
+    <code>RET_ARITH_ANN</code> convention above, <code>domain/comparison.py</code>'s
+    <code>compare_portfolios</code> takes exactly <em>one</em> <code>mu</code> and one
+    <code>sigma</code> parameter, used to compute both the current and proposed sides —
+    there is no <code>current_mu</code>/<code>proposed_mu</code> pair of parameters this
+    function could ever be called with, so the violation AC-7 names ("both sides of every
+    comparison derive from the same μ and Σ objects") is unrepresentable through this
+    signature, not merely avoided by convention. The complementary orchestration-level
+    check — that the <code>mu</code>/<code>sigma</code> objects the ANALYZE and OPTIMIZE
+    stages actually used really are the same objects TRANSFORM produced — is enforced by
+    an explicit <code>is</code> identity check in <code>pipeline/stages.py</code>'s
+    comparison stage, raising <code>ConventionMismatch</code> if it ever fails.
+  </p>
+
+  <h2>4. Random sampling labelled "Efficient Frontier"</h2>
+  <p>
+    <strong>V1, measured (<code>V1_AUDIT.md</code> §2.1).</strong> V1's "frontier" and
+    its "optimal" portfolios were the best of a random sample of weight vectors
+    (<code>np.random.random(...)</code>, normalised), not a numerical optimum — labelled
+    <code>"Efficient Frontier"</code> in the chart legend regardless. Uniform-then-normalise
+    sampling is also biased toward the centre of the weight simplex: measured over 4,000
+    draws on 4 assets, the maximum single-asset weight ever sampled was
+    <strong>0.943</strong> against a corner solution needing ~1.0. Against a true SLSQP
+    optimum with identical inputs, V1's best-of-4,000-draws Max Sharpe portfolio left
+    <strong>4.7% of Sharpe forgone</strong> (0.9453 vs. a true optimum of 0.9922), and its
+    best-of-4,000-draws Min Volatility portfolio carried <strong>2.2% more risk than
+    necessary</strong> (5.9751% vs. a true minimum of 5.8443%).
+  </p>
+  <p>
+    <strong>How V2 makes this structurally impossible.</strong> Every proposed portfolio
+    in this codebase is found by <code>domain/optimizer.py</code>'s
+    <code>optimize_portfolio</code>, a constrained numerical solve using SciPy's SLSQP —
+    there is no random-weight-sampling code path anywhere in this module for a caller to
+    reach instead. If the solver reports non-convergence, or returns weights that do not
+    sum to one within tolerance or contain a non-finite entry, <code>optimize_portfolio</code>
+    raises <code>OptimizerNonConvergenceError</code> rather than returning that result as
+    though it were valid — V1 had no equivalent check at all, having never solved
+    anything to check convergence of.
+  </p>
+
+  <h2>5. No reproducibility — a different "optimal" portfolio on every run</h2>
+  <p>
+    <strong>V1, measured (<code>V1_AUDIT.md</code> §2.1).</strong> No RNG seed existed
+    anywhere in the repository. Two consecutive, identical runs of V1 produced two
+    different "optimal" weight vectors — <code>[0.068, 0.080, 0.020, 0.832]</code>
+    (Sharpe 0.9313) versus <code>[0.015, 0.063, 0.014, 0.909]</code> (Sharpe 0.9690) — a
+    maximum single-weight difference of <strong>0.077, i.e. 7.7 percentage
+    points</strong>, between two runs of the same input. Two users given the same
+    portfolio on the same day would have received different advice.
+  </p>
+  <p>
+    <strong>How V2 makes this structurally impossible.</strong>
+    <code>domain/optimizer.py</code>'s own design note (citing TECH_SPEC.md §6.4) states it
+    directly: "SLSQP is deterministic given a fixed starting point; the starting point is
+    derived from the input, not randomised." The real starting point,
+    <code>x0 = np.full(n, 1.0 / n, dtype=float)</code> — equal weighting across the
+    ticker universe — is derived purely from the number of tickers requested; it is never
+    randomised and never seeded from wall-clock time or any other non-reproducible
+    source. The same semantic input therefore reaches the solver from the same starting
+    point every time.
+  </p>
+
+  <h2>6. Fabricated OHLCV data</h2>
+  <p>
+    <strong>V1, measured (<code>V1_AUDIT.md</code> §3.7).</strong> V1's dashboard
+    constructed, for every asset on every day, <code>Open = Close</code>,
+    <code>High = Close × 1.01</code>, <code>Low = Close × 0.99</code>, and a constant
+    <code>Volume = 1,000,000</code> — none of it real market data, none of it labelled as
+    fabricated, held in application state under the same key as the genuine
+    <code>Close</code> prices.
+  </p>
+  <p>
+    <strong>How V2 makes this structurally impossible.</strong> No module in this
+    codebase constructs a High, Low, Open or Volume figure from a Close price by formula.
+    <code>adapters/market_data.py</code>'s <code>YFinanceProvider</code> fetches genuine
+    adjusted-close prices from Yahoo Finance with <code>auto_adjust=True</code> passed
+    explicitly (V1's one financial-logic practice the audit itself called correct,
+    carried forward deliberately rather than by accident). The alternative,
+    network-free provider, <code>adapters/fixtures.py</code>'s <code>FixtureProvider</code>,
+    reads a single committed CSV panel that its own module docstring states is
+    "entirely SYNTHETIC, clearly-labelled data — NOT real historical market prices for
+    any real security," generated by a documented, fixed-seed script committed alongside
+    it — disclosed synthetic data used for tests and demos, never data invented and
+    presented as real.
+  </p>
+
+  <h2>7. The dead click handler</h2>
+  <p>
+    <strong>V1, measured (<code>V1_AUDIT.md</code> §5.1).</strong> V1's chart title
+    advertised itself as an interactive frontier the user could click to explore, and AST
+    analysis of the click-handling callback found an unconditional <code>return</code> at
+    line 688, leaving the 73 lines from 692 to 764 unreachable — including the
+    frontier-click branch, the Max Sharpe branch, and the Min Volatility branch. Clicking
+    the frontier always just re-rendered the current portfolio.
+  </p>
+  <p>
+    <strong>How V2 makes this structurally impossible.</strong> TECH_SPEC.md §1.1's
+    standing browser-JavaScript policy explicitly excludes click-to-explore on the
+    frontier, permits hover tooltips only, and names zero JavaScript as an acceptable
+    outcome for the A+ Efficient Frontier visualization if a static server-rendered chart
+    is used instead. Because this codebase renders server-side HTML and does not build a
+    click-to-explore interaction at all, there is no client-side click-handling code path
+    in this system for a dead branch to hide inside.
+  </p>
+
+  <h2>8. Zero tests, zero logging, and the documentation's own overclaiming</h2>
+  <p>
+    <strong>V1, measured (<code>V1_AUDIT.md</code> §0, §4.5, §4.6, §6.1, §6.2).</strong>
+    V1 shipped with 0 tests, 0 classes, 0 type hints, 0 logging statements, and 47
+    <code>print()</code> calls (including a debug print left inside a render path). Its
+    README claimed unit testing, "Production-ready exception management," comprehensive
+    logging, object-oriented architecture, type hints, a REST API, and a range of risk
+    analytics never implemented — 22 verified discrepancies in total (§6.1) — alongside a
+    self-assessed <em>"⭐⭐⭐⭐⭐ Expert"</em> rating in Finance, Data Science and
+    Programming. The audit names this documentation gap, not the code defects, as its own
+    single highest-severity finding (§6.2), on the reasoning that a reviewer who reads
+    "Expert" and then finds a dead click handler learns something specific and
+    unfavourable about calibration.
+  </p>
+  <p>
+    <strong>How V2 makes this structurally impossible.</strong> As of this page's own
+    rendering, this deployment's real <code>tests/</code> directory (configured as
+    <code>pyproject.toml</code>'s <code>[tool.pytest.ini_options]</code> `testpaths`)
+    contains <strong>{{ test_function_count }}</strong> test functions across
+    <strong>{{ test_file_count }}</strong> dedicated test files — counted live, by the
+    same AST scan on every request, not a number fixed into this page independently of
+    the code. <code>tests/test_no_print_statements.py</code> enforces, as a standing,
+    fabrication-tested invariant, that a grep-equivalent AST scan of
+    <code>domain/</code>, <code>pipeline/</code> and <code>adapters/</code> finds zero
+    <code>print()</code> calls; the same live scan run for this page currently counts
+    <strong>{{ print_call_count }}</strong>. Structured logging (via <code>structlog</code>)
+    carries <code>execution_id</code>, <code>analysis_fingerprint</code> and
+    <code>stage</code> on every record instead. As for the documentation register itself:
+    this page, and this codebase's other static pages, deliberately avoid "Expert,"
+    "production-ready," "enterprise-ready" or similar self-assessment language — the
+    direct behavioural repair of §6.2's finding. The corresponding rewrite of this
+    project's own README is a separate, later ticket (6.14) and has not been built as of
+    this page; this page does not claim it has.
+  </p>
+
+  <h2>9. What V1 got right, and what V2 kept</h2>
+  <p>
+    <code>V1_AUDIT.md</code> §2.2 and §8 credit several pieces of V1 as genuinely correct,
+    and this project's standing instruction (<code>CLAUDE.md</code>) is not to discard
+    them without reason. V2 keeps, and in places extends, each of the following:
+  </p>
+  <ul class="about__kept">
+    <li>
+      <strong>Portfolio-variance quadratic form, <code>wᵀΣw</code>.</strong> V1 computed
+      this correctly. <code>domain/conventions.py</code>'s <code>VOL_ANN</code> convention
+      keeps the identical formula.
+    </li>
+    <li>
+      <strong>Annualisation by trading days.</strong> V1's <code>× 252</code> covariance
+      and <code>√252</code> volatility scaling were correct. V2 keeps the same
+      annualisation factor (<code>domain/conventions.py</code>'s <code>TRADING_DAYS</code>,
+      value 252, referenced by identity rather than a repeated literal) while replacing
+      V1's plain sample covariance with a Ledoit-Wolf shrinkage estimate
+      (<code>COV_LW_ANN</code>) — the annualisation idea is kept, the estimator is
+      improved.
+    </li>
+    <li>
+      <strong>The adjusted-price (total-return) convention.</strong> V1's
+      <code>auto_adjust=True</code> call to <code>yfinance</code> was correct, if
+      accidental (the audit notes V1's own dead <code>'Adj Close'</code> branches show it
+      was not fully understood at the time). V2 keeps it, explicitly, as
+      <code>domain/conventions.py</code>'s named <code>PRICE_ADJ</code> convention.
+    </li>
+    <li>
+      <strong>Pinned dependency versions.</strong> V1's <code>requirements.txt</code>
+      pinned exact versions. V2's <code>pyproject.toml</code> keeps the practice, with a
+      floor and a major-version ceiling on every dependency.
+    </li>
+    <li>
+      <strong>The module-decomposition idea.</strong> V1's split into data / metrics /
+      optimization / input / presentation scripts was, per the audit, "the best
+      structural idea in the repository," even though every individual implementation
+      needed rewriting. V2 keeps the idea as its own <code>domain/</code> /
+      <code>pipeline/</code> / <code>adapters/</code> / <code>api/</code> layering.
+    </li>
+    <li>
+      <strong>The methodology-explainer writing.</strong> The audit calls
+      V1's <code>EFFICIENT_FRONTIER_EXPLAINED.md</code> "the best asset in the
+      repository." <code>web/templates/methodology.html</code> (ticket 6.9) is seeded
+      from it directly, corrected wherever it described V1's intent rather than its
+      actual, defective implementation.
+    </li>
+  </ul>
+
+  <p><a href="/">Start a run</a> · <a href="/methodology">Methodology</a></p>
+</body>
+</html>
