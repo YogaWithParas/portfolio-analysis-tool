@@ -116,7 +116,7 @@
           {% for check in non_passing -%}
             <tr>
               <td>{{ check.check_id }}</td>
-              <td>{{ check.status.name }}</td>
+              <td class="status status--{{ check.status.name|lower }}">{{ check.status.name }}</td>
               <td>{{ "%.4f"|format(check.threshold) }}</td>
               <td>
                 {% for key in check.measured_value.keys() | sort -%}

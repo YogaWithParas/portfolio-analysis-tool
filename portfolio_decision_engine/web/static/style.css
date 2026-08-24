@@ -1,0 +1,276 @@
+/*
+  BUILD_BACKLOG.md ticket 6.11 -- the single, hand-written stylesheet for
+  the five S1-S5 screens (MVP_SPEC.md §4, read directly this session).
+
+  No framework, no CDN, no build step -- TECH_SPEC.md §1's own "Styling"
+  row (read directly this session) names this file's approach directly:
+  hand-written CSS, no framework, because V1's Bootstrap-plus-emoji
+  register was judged wrong for this audience. research/V1_AUDIT.md §5.7
+  and §6.2 (both read directly this session) name the specific register
+  this file must not reproduce: emoji in the UI, oversized/decorative
+  fonts, pulse/click animation, undocumented color-coded threshold
+  badges, and a self-certifying "Expert"/"production-ready" tone. This
+  file avoids all five: no emoji characters anywhere below, no
+  @keyframes and no decorative transition, a plain system font stack at
+  ordinary sizes, and every functional color below is tied directly to
+  a status value the HTML already names (PASS/WARN/FAIL/BREACH/NOT_RUN),
+  never an unexplained numeric cutoff.
+
+  A restrained :hover/:focus border or background shift is used in a
+  few places -- not the kind of animation the audit's finding is about,
+  and explicitly distinguished from it in this ticket's own brief.
+*/
+
+:root {
+  --color-bg: #ffffff;
+  --color-text: #1a1a1a;
+  --color-muted: #5a5a5a;
+  --color-border: #d5d5d5;
+  --color-border-strong: #a8a8a8;
+  --color-accent: #1a4480;
+  --color-table-stripe: #f6f7f8;
+  --color-pass: #1c6b34;
+  --color-warn: #7a4a00;
+  --color-fail: #a3231c;
+  --color-not-run: #6b6b6b;
+  --font-sans: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  font-size: 16px;
+}
+
+body {
+  margin: 0 auto;
+  max-width: 68rem;
+  padding: 1.5rem 2rem 4rem;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: 1rem;
+  line-height: 1.55;
+}
+
+h1, h2, h3 {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--color-text);
+}
+
+h1 {
+  font-size: 1.6rem;
+  margin: 0 0 0.75rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 2px solid var(--color-border-strong);
+}
+
+h2 {
+  font-size: 1.2rem;
+  margin: 2rem 0 0.75rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid var(--color-border);
+}
+
+h3 {
+  font-size: 1.02rem;
+  margin: 1.25rem 0 0.5rem;
+}
+
+p {
+  margin: 0.5rem 0;
+}
+
+a {
+  color: var(--color-accent);
+  text-decoration: underline;
+}
+
+a:hover,
+a:focus {
+  color: var(--color-text);
+}
+
+code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+  background: var(--color-table-stripe);
+  border: 1px solid var(--color-border);
+  border-radius: 3px;
+  padding: 0.05rem 0.3rem;
+}
+
+pre {
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  background: var(--color-table-stripe);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  padding: 0.9rem;
+  overflow-x: auto;
+  max-height: 32rem;
+  overflow-y: auto;
+}
+
+pre code {
+  background: none;
+  border: none;
+  padding: 0;
+}
+
+/* Tables carry the bulk of this product's real content -- coverage,
+   compliance, trade lists, check detail -- so legibility here matters
+   more than any other single element on the page. */
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0 1.5rem;
+  font-size: 0.92rem;
+}
+
+caption {
+  text-align: left;
+  font-size: 0.85rem;
+  color: var(--color-muted);
+  margin-bottom: 0.35rem;
+}
+
+th, td {
+  text-align: left;
+  padding: 0.45rem 0.6rem;
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: top;
+}
+
+thead th {
+  border-bottom: 2px solid var(--color-border-strong);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+tbody tr:nth-child(even) {
+  background: var(--color-table-stripe);
+}
+
+/* Forms -- S1 "start a run" -- plain and dense, no wizard chrome. */
+fieldset {
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  padding: 0.9rem 1.1rem;
+  margin: 0 0 1rem;
+}
+
+legend {
+  font-weight: 600;
+  padding: 0 0.4rem;
+}
+
+label {
+  display: inline-block;
+  margin: 0.15rem 0;
+}
+
+input, select, textarea, button {
+  font-family: inherit;
+  font-size: 0.95rem;
+}
+
+input[type="text"], input[type="date"], select, textarea {
+  border: 1px solid var(--color-border-strong);
+  border-radius: 3px;
+  padding: 0.3rem 0.5rem;
+}
+
+input:focus, select:focus, textarea:focus, button:focus {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+button {
+  background: var(--color-accent);
+  color: var(--color-bg);
+  border: 1px solid var(--color-accent);
+  border-radius: 3px;
+  padding: 0.45rem 1.1rem;
+  cursor: pointer;
+}
+
+button:hover {
+  background: var(--color-text);
+  border-color: var(--color-text);
+}
+
+/* The run strip (ticket 6.4) -- eight stage chips, one status symbol
+   each, colored only by the real StageStatus value already in the
+   markup (run-strip__chip--pass/warn/fail/not_run). */
+.run-strip {
+  margin: 0.5rem 0 1.5rem;
+}
+
+.run-strip__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0 0 0.5rem;
+}
+
+.run-strip__chip {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  border: 1px solid var(--color-border-strong);
+  border-left-width: 4px;
+  border-radius: 3px;
+  padding: 0.25rem 0.55rem;
+  background: var(--color-bg);
+}
+
+.run-strip__chip--pass { border-left-color: var(--color-pass); }
+.run-strip__chip--warn { border-left-color: var(--color-warn); }
+.run-strip__chip--fail { border-left-color: var(--color-fail); }
+.run-strip__chip--not_run { border-left-color: var(--color-not-run); color: var(--color-muted); }
+
+.run-strip__summary {
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  color: var(--color-muted);
+}
+
+/* Status text reused wherever a PASS/WARN/FAIL/BREACH value from the
+   domain layer is rendered directly (compliance table, failure-detail
+   check table) -- color only, no badge shape, tied to the literal
+   status string already in the HTML. */
+.status--pass { color: var(--color-pass); font-weight: 600; }
+.status--warn { color: var(--color-warn); font-weight: 600; }
+.status--fail { color: var(--color-fail); font-weight: 600; }
+.status--breach { color: var(--color-fail); font-weight: 600; }
+
+.explanation__statements {
+  padding-left: 1.4rem;
+}
+
+.explanation__statement {
+  margin: 0.4rem 0;
+}
+
+.explanation__template-id {
+  margin-left: 0.4rem;
+  color: var(--color-muted);
+}
+
+.run-record__json {
+  white-space: pre;
+}
+
+footer, .site-footer {
+  margin-top: 3rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--color-border);
+  font-size: 0.88rem;
+  color: var(--color-muted);
+}

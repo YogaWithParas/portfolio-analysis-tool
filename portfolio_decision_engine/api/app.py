@@ -251,6 +251,19 @@ which no route in this module does anywhere else), so the counts this
 page discloses are read live from the real source tree on every request
 and cannot silently drift from what `pytest`/the invariant test would
 actually find.
+
+--- Ticket 6.11 (stylesheet mount) -------------------------------------------
+
+BUILD_BACKLOG.md ticket 6.11's own line ("CSS, ~200 lines. No emoji, no
+animation, no Bootstrap") and TECH_SPEC.md §1's "Styling" row (both read
+directly this session) call for one hand-written stylesheet, no
+framework. `web/static/style.css` is that stylesheet; `STATIC_DIR`/the
+`app.mount("/static", ...)` call below (immediately after `templates`)
+is the only change this ticket makes to this module -- serving that one
+file at `/static/style.css`, which every full-page template's `<head>`
+(`start_run.html`, `run_result.html`, `methodology.html`, `about.html`)
+now links to. No route logic, schema, or domain call site in this
+module is touched by this ticket.
 """
 
 from __future__ import annotations
@@ -264,6 +277,7 @@ from typing import Any
 import yaml  # type: ignore[import-untyped]  # PyYAML ships no inline type stubs
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
@@ -293,8 +307,19 @@ app = FastAPI(title="Portfolio Decision Engine")
 # derivation for the sibling `fixtures/` directory.
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "web" / "templates"
+STATIC_DIR = Path(__file__).resolve().parent.parent / "web" / "static"
 
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+# BUILD_BACKLOG.md ticket 6.11 -- the one hand-written stylesheet
+# (`web/static/style.css`) every full-page template links to as
+# `/static/style.css`. TECH_SPEC.md §1's own "Styling" row (read
+# directly this session) names hand-written CSS with no framework as
+# the decision; this mount is the only wiring that decision needs on
+# the FastAPI side -- no new dependency (`fastapi.staticfiles` ships
+# with the already-pinned `fastapi` package, re-exporting
+# `starlette.staticfiles.StaticFiles`).
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # Human-readable labels for the three demonstration fixtures, reproduced
 # from MVP_SPEC.md §6's own subsection headings (read directly this

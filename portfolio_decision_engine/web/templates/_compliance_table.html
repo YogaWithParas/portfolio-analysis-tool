@@ -82,7 +82,7 @@
           <tr>
             <td>{{ evaluation.rule_id }}</td>
             <td>{{ "%.2f"|format(evaluation.limit * 100) }}%</td>
-            <td>{{ evaluation.status.value }}</td>
+            <td class="status status--{{ evaluation.status.value|lower }}">{{ evaluation.status.value }}</td>
             <td>
               {% for ticker in evaluation.measured_value.keys() | sort -%}
                 {{ ticker }}: {{ "%.2f"|format(evaluation.measured_value[ticker] * 100) }}%{% if not loop.last %}, {% endif -%}
@@ -121,7 +121,7 @@
           <tr>
             <td>{{ evaluation.rule_id }}</td>
             <td>{{ "%.2f"|format(evaluation.limit * 100) }}%</td>
-            <td>{{ evaluation.status.value }}</td>
+            <td class="status status--{{ evaluation.status.value|lower }}">{{ evaluation.status.value }}</td>
             <td>
               {% for ticker in evaluation.measured_value.keys() | sort -%}
                 {{ ticker }}: {{ "%.2f"|format(evaluation.measured_value[ticker] * 100) }}%{% if not loop.last %}, {% endif -%}
