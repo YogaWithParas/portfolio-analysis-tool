@@ -1,8 +1,14 @@
 name: CI
 
 # BUILD_BACKLOG.md ticket 0.4: lint -> typecheck -> test, in that order.
-# Deployment-phase steps (e.g. build/Docker, per TECH_SPEC.md §11) are out
-# of scope for this workflow.
+# BUILD_BACKLOG.md ticket 6.12 adds the fourth step: TECH_SPEC.md §11
+# "Deployment" (read directly this session) states the full CI pipeline as
+# "GitHub Actions: lint -> typecheck -> test -> build" -- "build" is a
+# `docker build` of the root Dockerfile, build only. This workflow does not
+# push the built image to any registry -- no registry credentials exist in
+# this repository's secrets, and none are added here; publishing an image
+# is a later, separate deployment concern (BUILD_BACKLOG.md ticket 6.13),
+# not this workflow's.
 
 on:
   push:
@@ -32,3 +38,6 @@ jobs:
 
       - name: Test (pytest)
         run: pytest
+
+      - name: Build (docker)
+        run: docker build -t portfolio-decision-engine:ci .

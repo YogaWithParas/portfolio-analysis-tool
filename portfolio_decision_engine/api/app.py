@@ -264,6 +264,64 @@ file at `/static/style.css`, which every full-page template's `<head>`
 (`start_run.html`, `run_result.html`, `methodology.html`, `about.html`)
 now links to. No route logic, schema, or domain call site in this
 module is touched by this ticket.
+
+--- Ticket 6.12 (Dockerfile; `debug=False`; no import-time network I/O; `/health`) ---
+
+BUILD_BACKLOG.md ticket 6.12's own line (read directly this session):
+"Dockerfile; `debug=False`; **no import-time network I/O**; `/health`" --
+acceptance criterion "Container starts clean; no fetch on import."
+TECH_SPEC.md §11 "Deployment" (read directly this session) states the
+same three requirements this module's own share of the ticket touches:
+"Uvicorn behind the platform's proxy. `debug=False`. No import-time
+network I/O -- V1 called `load_initial_data()` at module import, outside
+any `__main__` guard, causing a double fetch on every start under the
+Dash reloader." and "`/health` for the platform's check." TECH_SPEC.md
+§10's own API surface table (read directly this session) lists
+`GET /health` -- "Liveness" -- as a Scope A route.
+
+Two changes, both in this module:
+
+1. `app = FastAPI(...)` (below) now passes `debug=False` explicitly --
+   already FastAPI's own default in the pinned version, but TECH_SPEC.md
+   §11 names it as a standing requirement, not merely a default to be
+   silently relied upon; stating it here means a future change to
+   FastAPI's own default can never silently flip this application's
+   error-page verbosity in production.
+2. `health_check`, at the bottom of this module, is `GET /health`: a
+   liveness probe that returns a trivial `{"status": "ok"}` JSON body
+   and touches nothing else -- no fixture read, no mandate lookup, no
+   call into `run_full_pipeline` or any adapter, so it carries no
+   pipeline side effects and cannot itself become a source of the
+   "double fetch" defect this ticket repairs.
+
+The ticket's own core acceptance criterion -- "no fetch on import" -- is
+a property of this module's IMPORT-TIME (module-level) code, not of any
+one route body. Every module-level statement in this file (the `FastAPI`/
+`Jinja2Templates`/`StaticFiles` construction, the `app.mount(...)` call,
+every `_FIXTURE_LABELS`/`_FIXTURE_AS_OF`/`_FIXTURE_LOOKBACK` literal, and
+every `@app.get`/`@app.post` decorator, all of which execute merely by
+importing this module) constructs objects and registers routes only --
+none of it calls `run_full_pipeline`, `YFinanceProvider`, `FixtureProvider`,
+or `load_mandate`. `adapters/market_data.py`'s own module docstring
+(read directly this session) already documents `_fetch_single_ticker_history`
+as "the *only* place in this module that calls out to `yfinance`", and
+that function is called only from inside `YFinanceProvider.get_price_history`
+-- a method body, never executed by merely importing the module. Verified
+here by `tests/test_no_import_time_network_io.py`, both a dynamic check
+(a fresh import of this module, with `yfinance.Ticker` monkeypatched to a
+tripwire that raises if called at all, imported after clearing this
+module and `adapters/market_data.py` from `sys.modules`) and a static,
+AST-based closed-allowlist check of this module's own module-level
+`ast.Call` nodes -- the same AST-scanning style `test_import_boundary.py`'s
+`find_banned_imports` and `test_no_print_statements.py`'s `find_print_calls`
+already established as this codebase's precedent for this kind of
+standing invariant.
+
+`Dockerfile` (repository root, not this module) is this ticket's other
+deliverable -- a multi-stage build, non-root user, no `--reload`, `PORT`
+read from the environment with a sane default -- see that file's own
+comments for the full design; nothing in this module changes to support
+it beyond the two points above.
 """
 
 from __future__ import annotations
@@ -299,7 +357,7 @@ from portfolio_decision_engine.pipeline.context import (
 )
 from portfolio_decision_engine.pipeline.stages import FullRunResult, run_full_pipeline
 
-app = FastAPI(title="Portfolio Decision Engine")
+app = FastAPI(title="Portfolio Decision Engine", debug=False)
 
 # `Path(__file__).resolve().parent.parent` from
 # `portfolio_decision_engine/api/app.py` is `portfolio_decision_engine/`,
@@ -853,3 +911,18 @@ def about_page(request: Request) -> Any:
             "print_call_count": _count_runtime_print_calls(),
         },
     )
+
+
+@app.get("/health")
+def health_check() -> dict[str, str]:
+    """`GET /health` -- BUILD_BACKLOG.md ticket 6.12. TECH_SPEC.md §10's own API surface
+    table (read directly this session) lists this route as "Liveness"; TECH_SPEC.md §11
+    "Deployment" (read directly this session) names it "for the platform's check."
+
+    Liveness only, per this module's own docstring, "Ticket 6.12": no
+    fixture read, no mandate lookup, no call into `run_full_pipeline` or
+    any adapter -- just confirmation that this process is up and able to
+    handle a request. Returns a plain dict; FastAPI serializes it as a
+    trivial `{"status": "ok"}` JSON body with a `200` status.
+    """
+    return {"status": "ok"}

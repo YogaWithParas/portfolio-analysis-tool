@@ -1,0 +1,19 @@
+# .dockerignore -- companion to the root Dockerfile, BUILD_BACKLOG.md
+# ticket 6.12. Keeps the build context small and excludes anything the
+# Dockerfile's own COPY instructions never name -- most importantly
+# `.venv/` (the local development virtual environment, not needed inside
+# the image; `pip install .` in the builder stage creates its own) and
+# `.git/`, whose combined size would otherwise dominate every `docker
+# build` invocation's context upload for no benefit to the built image.
+
+.venv/
+.git/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+__pycache__/
+*.pyc
+htmlcov/
+.coverage
+*.egg-info/
