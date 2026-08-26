@@ -42,6 +42,32 @@
   `record.results.comparison is none` whenever STAGE 7 COMPARE never
   completed -- one honest sentence naming the halting stage, no trade
   table, no fabricated turnover figure in its place.
+
+  --- Design: ticket 6.13b item 7 -- prominent, scannable trade summary ----
+
+  IMPLEMENTATION_STATE.md Known Item 29 ("ticket 6.13b"), item 7: "Make
+  trade summary prominent and largest trades easier to scan." Below, a
+  `trade-list__largest` callout lists the first up-to-three entries of
+  `trade_list.trades` itself -- `domain/comparison.py`'s own `TradeList`
+  docstring and `build_trade_list` (read directly this session) already
+  guarantee this tuple is ordered by `|delta_weight|` descending ("Every
+  `Trade`, ordered by `|delta_weight|` descending"; `trades.sort(key=
+  lambda trade: abs(trade.delta_weight), reverse=True)`), so simply
+  slicing it (`trade_list.trades[:3]`) is the largest-trades ranking --
+  no second, independently-maintained sort that could drift from the
+  domain layer's own established order. Positioned directly under the
+  turnover figure, before the full per-trade table. The full table's own
+  literal content (every header/cell `tests/test_result_view.py` asserts
+  on) is unchanged.
+
+  --- Design: ticket 6.13b item 4 -- de-emphasized convention labels ------
+
+  Same treatment `_comparison.html`'s own "Design: ticket 6.13b item 4"
+  section documents: `TURNOVER_ONE_WAY`/"(no register convention)" stay
+  genuinely present (AC-9 is a frozen earlier acceptance criterion, not
+  something this ticket may remove) but wrapped whole, never mid-string,
+  in a `convention-label` span `web/static/style.css` renders smaller and
+  muted.
 #}
 <div class="trade-list">
   <h2>Trades required</h2>
@@ -56,7 +82,7 @@
     {% set trade_list = record.results.comparison.trade_list -%}
 
     <p class="trade-list__turnover">
-      One-way turnover ({{ trade_list.convention.id }}):
+      <span class="convention-label">One-way turnover ({{ trade_list.convention.id }})</span>:
       <strong>{{ "%.2f"|format(trade_list.turnover * 100) }}%</strong>
     </p>
     <p class="trade-list__cost-note">
@@ -64,20 +90,37 @@
       transaction-cost model is MVP B scope, not yet built.
     </p>
 
+    {% if trade_list.trades -%}
+      <div class="trade-list__largest">
+        <h3>Largest trades</h3>
+        <ul>
+          {% for trade in trade_list.trades[:3] -%}
+            <li>
+              {{ trade.direction }} {{ trade.ticker }}{% set name = security_name(trade.ticker) %}{% if name %} ({{ name }}){% endif %}:
+              {{ "%.2f"|format(trade.current_weight * 100) }}% &#8594; {{ "%.2f"|format(trade.proposed_weight * 100) }}%
+              ({{ "%+.2f"|format(trade.delta_weight * 100) }}%)
+            </li>
+          {% endfor -%}
+        </ul>
+      </div>
+    {%- endif %}
+
     <table class="trade-list__trades">
       <thead>
         <tr>
           <th>Ticker</th>
+          <th>Security</th>
           <th>Direction</th>
-          <th>Current weight (no register convention)</th>
-          <th>Proposed weight (no register convention)</th>
-          <th>Delta weight (no register convention)</th>
+          <th><span class="convention-label">Current weight (no register convention)</span></th>
+          <th><span class="convention-label">Proposed weight (no register convention)</span></th>
+          <th><span class="convention-label">Delta weight (no register convention)</span></th>
         </tr>
       </thead>
       <tbody>
         {% for trade in trade_list.trades -%}
           <tr>
             <td>{{ trade.ticker }}</td>
+            <td>{{ security_name(trade.ticker) or "—" }}</td>
             <td>{{ trade.direction }}</td>
             <td>{{ "%.2f"|format(trade.current_weight * 100) }}%</td>
             <td>{{ "%.2f"|format(trade.proposed_weight * 100) }}%</td>

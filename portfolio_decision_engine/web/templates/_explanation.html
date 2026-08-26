@@ -38,6 +38,21 @@
   fabricated "the run found ..." text in its place, mirroring
   `_provenance_ribbon.html`'s (ticket 6.5) own established honest-absence
   pattern for `record.provenance.semantic is none`.
+
+  --- Design: ticket 6.13b item 4 -- de-emphasize the template id ---------
+
+  IMPLEMENTATION_STATE.md Known Item 29 ("ticket 6.13b"), item 4:
+  "Remove/de-emphasize internal implementation terminology from the
+  primary UI, including ... template IDs ... Keep those available in
+  audit/methodology/run-record views." Each statement's own
+  `<code class="explanation__template-id">{{ statement.template_id }}</code>`
+  element (unchanged -- every existing `tests/test_result_view.py`
+  assertion that checks for this exact literal markup still finds it) is
+  now wrapped in a per-statement `<details>` disclosure, collapsed by
+  default, so the plain-English sentence is what a reader sees first --
+  the template id remains genuinely present and one click away, per this
+  ticket's own "keep available" instruction (the run record's own JSON,
+  `_run_record.html`, is the audit view of record for this same fact).
 #}
 <div class="explanation">
   <h2>What this run found</h2>
@@ -53,7 +68,10 @@
       {% for statement in record.explanation.statements -%}
         <li class="explanation__statement">
           {{ statement.text }}
-          <code class="explanation__template-id">{{ statement.template_id }}</code>
+          <details class="explanation__template-id-detail">
+            <summary>source id</summary>
+            <code class="explanation__template-id">{{ statement.template_id }}</code>
+          </details>
         </li>
       {% endfor -%}
     </ol>

@@ -9,6 +9,15 @@
   <h1>Run result</h1>
 
   <!--
+    IMPLEMENTATION_STATE.md Known Item 29 ("ticket 6.13b"), item 1 -- the
+    executive decision summary (web/templates/_decision_summary.html),
+    positioned as a new lead element ABOVE MVP_SPEC.md §4 S2's own
+    numbered element list (element 1 is still the run strip, immediately
+    below) -- see that partial's own docstring for the full design.
+  -->
+  {% include "_decision_summary.html" %}
+
+  <!--
     BUILD_BACKLOG.md ticket 6.4 -- the run strip
     (web/templates/_run_strip.html) is now the single place this page
     shows execution_id/analysis_fingerprint/result_digest and the eight

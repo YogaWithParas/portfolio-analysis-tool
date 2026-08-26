@@ -208,7 +208,12 @@ button:hover {
 
 /* The run strip (ticket 6.4) -- eight stage chips, one status symbol
    each, colored only by the real StageStatus value already in the
-   markup (run-strip__chip--pass/warn/fail/not_run). */
+   markup (run-strip__chip--pass/warn/fail/not_run). Ticket 6.13b item 2
+   (below, within this same block) enlarges the chips and separates the
+   raw technical identifiers from the human-relevant facts within the
+   summary line, purely via styling -- see _run_strip.html's own "Design:
+   ticket 6.13b item 2" section for why the underlying markup/text is
+   unchanged. */
 .run-strip {
   margin: 0.5rem 0 1.5rem;
 }
@@ -216,17 +221,18 @@ button:hover {
 .run-strip__chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.4rem;
-  margin: 0 0 0.5rem;
+  gap: 0.5rem;
+  margin: 0 0 0.6rem;
 }
 
 .run-strip__chip {
   font-family: var(--font-mono);
-  font-size: 0.82rem;
+  font-size: 0.92rem;
+  font-weight: 600;
   border: 1px solid var(--color-border-strong);
-  border-left-width: 4px;
+  border-left-width: 5px;
   border-radius: 3px;
-  padding: 0.25rem 0.55rem;
+  padding: 0.35rem 0.7rem;
   background: var(--color-bg);
 }
 
@@ -236,8 +242,83 @@ button:hover {
 .run-strip__chip--not_run { border-left-color: var(--color-not-run); color: var(--color-muted); }
 
 .run-strip__summary {
+  font-size: 0.9rem;
+}
+
+/* Item 2's own visual-hierarchy split: raw hash-like identifiers
+   (analysis fingerprint/result digest/execution id) are de-emphasized
+   (smaller, muted, monospace, as before); the human-relevant facts
+   (as-of/observation count/asset count, or the halt reason) are the
+   normal-weight, larger, more legible part of the line. */
+.run-strip__ids {
+  display: block;
   font-family: var(--font-mono);
-  font-size: 0.85rem;
+  font-size: 0.78rem;
+  color: var(--color-muted);
+}
+
+.run-strip__facts {
+  display: block;
+  font-size: 0.95rem;
+  color: var(--color-text);
+  margin-top: 0.15rem;
+}
+
+.run-strip__facts--halted {
+  color: var(--color-fail);
+  font-weight: 600;
+}
+
+/* The executive decision summary (ticket 6.13b item 1) -- the first
+   thing on the result page, deliberately the most visually prominent
+   element on it. */
+.decision-summary {
+  margin: 0 0 1.25rem;
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--color-border-strong);
+  border-left: 5px solid var(--color-accent);
+  border-radius: 4px;
+  background: var(--color-table-stripe);
+}
+
+.decision-summary h2 {
+  margin-top: 0;
+  border-bottom: none;
+}
+
+.decision-summary__demo-label {
+  font-weight: 600;
+  color: var(--color-warn);
+}
+
+.decision-summary__halted {
+  font-weight: 600;
+  color: var(--color-fail);
+}
+
+.decision-summary__headline {
+  font-size: 1.08rem;
+  font-weight: 600;
+}
+
+.decision-summary__facts {
+  margin: 0.6rem 0 0;
+  padding-left: 1.2rem;
+}
+
+.decision-summary__facts li {
+  margin: 0.2rem 0;
+}
+
+/* Ticket 6.13b item 4 -- internal implementation terminology
+   (RET_ARITH_ANN/VOL_ANN/TURNOVER_ONE_WAY convention ids, and the "(no
+   register convention)" disclosure) genuinely stays present, per AC-9
+   (BUILD_BACKLOG.md ticket 6.6), but de-emphasized: smaller, muted,
+   normal weight, so a reader's eye lands on the metric name/number
+   first. Used by _comparison.html/_trade_list.html/_compliance_table.html. */
+.convention-label {
+  font-size: 0.82em;
+  font-weight: 400;
   color: var(--color-muted);
 }
 
@@ -249,6 +330,53 @@ button:hover {
 .status--warn { color: var(--color-warn); font-weight: 600; }
 .status--fail { color: var(--color-fail); font-weight: 600; }
 .status--breach { color: var(--color-fail); font-weight: 600; }
+
+/* Ticket 6.13b item 3 -- a BREACH whose measured excess is within this
+   run's own post-solve solver tolerance is still labelled BREACH (raw,
+   unweakened, audit-visible -- see _compliance_table.html's own
+   "Design: ticket 6.13b item 3" section), with this second, distinctly
+   colored label placed directly beneath it. */
+.status--pass-tolerance {
+  display: inline-block;
+  color: var(--color-pass);
+  font-weight: 600;
+  font-size: 0.85em;
+}
+
+/* `<details>`/`<summary>` -- used throughout the result page (ticket
+   6.13b items 4/5/6/8) to demote secondary/audit material (per-holding
+   risk-contribution detail, per-ticker provenance detail, a statement's
+   own template id) beneath a plain-English summary line, without
+   removing it -- native HTML disclosure widgets, no JavaScript. */
+details {
+  margin: 0.6rem 0;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  padding: 0.5rem 0.75rem;
+}
+
+details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--color-accent);
+}
+
+details[open] > summary {
+  margin-bottom: 0.5rem;
+}
+
+.explanation__template-id-detail {
+  display: inline-block;
+  margin: 0.15rem 0 0 0.5rem;
+  padding: 0.1rem 0.4rem;
+  border-color: var(--color-border);
+}
+
+.explanation__template-id-detail > summary {
+  font-size: 0.78rem;
+  font-weight: 400;
+  color: var(--color-muted);
+}
 
 .explanation__statements {
   padding-left: 1.4rem;
@@ -265,6 +393,38 @@ button:hover {
 
 .run-record__json {
   white-space: pre;
+}
+
+/* Ticket 6.13b item 7 -- the largest-trades callout, positioned above
+   the full trade table so the most consequential trades are scannable
+   without reading the whole list. */
+.trade-list__largest {
+  margin: 0.6rem 0 1rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--color-border-strong);
+  border-radius: 4px;
+  background: var(--color-table-stripe);
+}
+
+.trade-list__largest h3 {
+  margin-top: 0;
+}
+
+.trade-list__largest ul {
+  margin: 0.3rem 0 0;
+  padding-left: 1.2rem;
+}
+
+/* Ticket 6.13b item 12 -- the start page's labelled real-world example,
+   visually distinguished from the Reproducible Demo fieldset above it. */
+.start-run__real-world-example {
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px dashed var(--color-border-strong);
+}
+
+.start-run__real-world-example pre {
+  font-size: 0.82rem;
 }
 
 footer, .site-footer {

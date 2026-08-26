@@ -78,6 +78,23 @@
   shown only when the halting stage's own `key_outputs` genuinely
   carries a `failed_checks` entry -- never a fabricated count for a
   halt (e.g. at INGEST) that has no such concept.
+
+  --- Design: ticket 6.13b item 2 -- visual hierarchy ------------------------
+
+  IMPLEMENTATION_STATE.md Known Item 29 ("ticket 6.13b"), item 2: "Improve
+  visual hierarchy of the 8-stage run strip." The exact literal text and
+  ordering every existing test in `tests/test_run_strip.py` asserts on is
+  preserved byte-for-byte below (every chip's own `title="..."`/symbol
+  markup, and every `analysis .../result .../exec .../as-of .../N obs/N
+  assets/HALTED AT .../N checks failed/no analytics produced` segment) --
+  only two presentational `<span>` wrappers are added around the existing
+  text, giving `web/static/style.css` a hook to size/weight the
+  human-relevant facts (as-of/obs/assets, or the halt reason) more
+  prominently than the raw hash-like identifiers (analysis fingerprint,
+  result digest, execution id) -- de-emphasis via styling, not text
+  removal, so `record.identity.*`/execution identity stays exactly as
+  visible (and exactly as testable) as before, per item 14's own "preserve
+  ... execution identity, result digest" instruction.
 #}
 <div class="run-strip">
   <p class="run-strip__chips">
@@ -96,6 +113,7 @@
   </p>
 
   <p class="run-strip__summary">
+    <span class="run-strip__ids" title="Technical identifiers -- see the run record for full detail">
     {%- if record.identity.analysis_fingerprint -%}
       analysis {{ record.identity.analysis_fingerprint }}
     {%- else -%}
@@ -103,11 +121,15 @@
     {%- endif -%}
     {%- if record.identity.result_digest %} · result {{ record.identity.result_digest }}{% endif -%}
     · exec {{ record.identity.execution_id }}
+    </span>
     {%- if record.terminal_status.completed -%}
+      <span class="run-strip__facts">
       · as-of {{ record.inputs.as_of }}
       · {{ record.provenance.semantic.coverage | map(attribute="observation_count") | max }} obs
       · {{ record.inputs.holdings.tickers | length }} assets
+      </span>
     {%- else -%}
+      <span class="run-strip__facts run-strip__facts--halted">
       · HALTED AT {{ record.terminal_status.halted_at.value }}
       {%- for stage in record.stages -%}
         {%- if stage.stage == record.terminal_status.halted_at and "failed_checks" in stage.key_outputs -%}
@@ -115,6 +137,7 @@
         {%- endif -%}
       {%- endfor -%}
       · no analytics produced
+      </span>
     {%- endif -%}
   </p>
 </div>

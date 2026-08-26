@@ -1,0 +1,130 @@
+{#
+  IMPLEMENTATION_STATE.md Known Item 29 ("ticket 6.13b" -- a UI/UX polish
+  pass inserted between backlog tickets 6.13 and 6.14, since
+  BUILD_BACKLOG.md itself is frozen and does not contain this ticket),
+  item 1: "Add an executive decision summary near the top of the result
+  page."
+
+  Positioned as a new lead element ABOVE MVP_SPEC.md §4 S2's own
+  numbered element list (read directly this session), which still
+  begins at "1. Run strip" -- this partial does not renumber or
+  reorder any of S2's own ten elements; it sits above all of them, per
+  this ticket's own coordinator-set scope note (IMPLEMENTATION_STATE.md
+  Known Item 29's "Coordinator's operational reading" paragraph).
+
+  Context: `record` (pipeline.context.RunRecord), shared automatically
+  with this partial by Jinja's default include-context behaviour. Every
+  fact below is read directly off `record` -- the same objects
+  `_run_strip.html`/`_explanation.html`/`_comparison.html`/
+  `_trade_list.html`/`_compliance_table.html` already render -- never
+  independently recomputed, and never a new financial calculation.
+
+  --- Design: item 9 -- REPRODUCIBLE SYNTHETIC DEMONSTRATION label --------
+
+  `web/security_names.py`'s `all_tickers_are_recognized_synthetic`
+  (registered as a Jinja global by `api/app.py`, see that module's own
+  "Ticket 6.13b" section) is `True` only when every ticker in
+  `record.inputs.holdings.tickers` is one of this codebase's own
+  committed synthetic fixture tickers (`SYNA`..`SYNI`,
+  `BRKNA`..`BRKND`) -- never a guess based on ticker shape/prefix
+  pattern-matching, and never `True` for an empty/unknown ticker set.
+  When true, this partial states plainly that the run's own data is a
+  reproducible synthetic demonstration, not real market data for real
+  companies -- item 9's own explicit instruction.
+
+  --- Design: honest content for a halted run ------------------------------
+
+  Mirrors every other partial's established "honest absence" pattern
+  (`_explanation.html`/`_comparison.html`/`_trade_list.html`/
+  `_compliance_table.html`, tickets 6.5/6.6): when
+  `record.terminal_status.completed` is `False`, this partial states
+  that plainly, naming the halting stage, and renders no recommendation,
+  no metric deltas, and no mandate verdict -- `_failure_detail.html`
+  (immediately below the run strip) is where the real failed-check
+  detail lives; this summary does not duplicate it.
+
+  --- Design: the headline sentence ----------------------------------------
+
+  `record.explanation.statements[0].text` is STAGE 8 EXPLAIN's own
+  first, highest-priority deterministic statement (`domain/
+  explanation.py`'s rule-engine, ticket 4.10) -- reused verbatim as this
+  summary's headline, never a new, separately-worded recommendation that
+  could drift from what STAGE 8 itself concluded.
+
+  --- Design: the key-numbers list -----------------------------------------
+
+  Every value below is read directly off `record.results.comparison`
+  (`domain.comparison.ComparisonResult`, the same object
+  `_comparison.html`/`_trade_list.html` already render) -- delta expected
+  return, delta volatility, one-way turnover -- plus the proposed
+  portfolio's own compliance verdict, sourced from
+  `record.results.proposed_compliance`/`.proposed_compliance_within_
+  tolerance` (see `_compliance_table.html`'s own "Design: item 3" section
+  for the full tolerance-wording rationale, applied identically here).
+#}
+<div class="decision-summary">
+  <h2>Summary</h2>
+
+  {% if record.inputs.holdings is not none
+      and all_tickers_are_recognized_synthetic(record.inputs.holdings.tickers) -%}
+    <p class="decision-summary__demo-label">
+      REPRODUCIBLE SYNTHETIC DEMONSTRATION — every ticker in this run's
+      portfolio is a fabricated, synthetic identifier from this
+      application's own built-in Reproducible Demo data. None represents
+      a real company; prices are deterministically generated, not fetched
+      from any real market.
+    </p>
+  {%- endif %}
+
+  {% if not record.terminal_status.completed -%}
+    <p class="decision-summary__halted">
+      This run did not complete. It halted at
+      <strong>{{ record.terminal_status.halted_at.value }}</strong> —
+      see "Failing stage" below for the full detail. No recommendation
+      can be produced until the underlying issue is resolved and the run
+      is resubmitted.
+    </p>
+  {%- else -%}
+    <p class="decision-summary__headline">
+      {%- if record.explanation is not none and record.explanation.statements -%}
+        {{ record.explanation.statements[0].text }}
+      {%- else -%}
+        This run completed but produced no written recommendation.
+      {%- endif -%}
+    </p>
+
+    {% set comparison = record.results.comparison -%}
+    {% if comparison is not none -%}
+      <ul class="decision-summary__facts">
+        <li>
+          Expected return: {{ "%.2f"|format(comparison.current_expected_return.value * 100) }}%
+          &#8594; {{ "%.2f"|format(comparison.proposed_expected_return.value * 100) }}%
+          ({{ "%+.2f"|format(comparison.delta_expected_return * 100) }}%)
+        </li>
+        <li>
+          Volatility: {{ "%.2f"|format(comparison.current_volatility.value * 100) }}%
+          &#8594; {{ "%.2f"|format(comparison.proposed_volatility.value * 100) }}%
+          ({{ "%+.2f"|format(comparison.delta_volatility * 100) }}%)
+        </li>
+        <li>
+          Turnover required to reach the proposed portfolio:
+          {{ "%.2f"|format(comparison.trade_list.turnover * 100) }}%
+        </li>
+        {% set proposed_compliance = record.results.proposed_compliance -%}
+        {% if proposed_compliance is not none -%}
+          <li>
+            Proposed portfolio mandate status:
+            {%- if proposed_compliance.breach_count == 0 %}
+              fully compliant.
+            {%- elif record.results.proposed_compliance_within_tolerance %}
+              compliant (within solver tolerance — see mandate compliance detail below).
+            {%- else %}
+              {{ proposed_compliance.breach_count }} rule(s) breached — see mandate
+              compliance detail below.
+            {%- endif -%}
+          </li>
+        {%- endif %}
+      </ul>
+    {%- endif %}
+  {%- endif %}
+</div>

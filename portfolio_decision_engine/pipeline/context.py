@@ -698,11 +698,34 @@ class RunResults:
     `_build_run_provenance`'s own `artifacts.price_history is None`
     guard already uses for `RunProvenance`, since a `DataQualityReport`
     cannot exist without a retrieved panel to check.
+
+    `proposed_compliance_within_tolerance` -- IMPLEMENTATION_STATE.md
+    Known Item 29 ("ticket 6.13b"), item 3 -- is `pipeline.stages.
+    RunArtifacts.proposed_compliance_within_tolerance`, embedded by
+    reference, never recomputed with a second, independently-typed
+    tolerance value: `pipeline/stages.py`'s `_stage_compare` sets it
+    `True` at the exact same point it sets `proposed_compliance_report`
+    (immediately after confirming every breach `proposed_compliance`
+    carries, if any, has a measured excess within that stage's own
+    `_COMPLIANCE_TOLERANCE`) -- so whenever `proposed_compliance` is
+    populated at all, this field is a real, already-computed fact about
+    it, not a UI-invented one. Presentation layers (e.g.
+    `web/templates/_compliance_table.html`) read this field to choose
+    different *display wording* for a `BREACH` that is solver noise
+    rather than a genuine mandate violation -- the raw `RuleStatus.
+    BREACH` value on the affected `RuleEvaluation`(s) is never altered or
+    hidden. Unlike `RunArtifacts`' own field, this field carries no
+    default -- `_build_run_results` always passes it explicitly, reading
+    whatever value `artifacts.proposed_compliance_within_tolerance`
+    genuinely holds (its own default is `False`, for a run where COMPARE
+    never reached its PASS return -- FAILed or never ran -- which has
+    nothing genuine to certify).
     """
 
     comparison: ComparisonResult | None
     current_compliance: ComplianceReport | None
     proposed_compliance: ComplianceReport | None
+    proposed_compliance_within_tolerance: bool
     proposed_weights: Weights | None
     quality_report: DataQualityReport | None
 
@@ -848,6 +871,7 @@ def _build_run_results(artifacts: "RunArtifacts") -> RunResults:
         comparison=artifacts.comparison_result,
         current_compliance=artifacts.compliance_report,
         proposed_compliance=artifacts.proposed_compliance_report,
+        proposed_compliance_within_tolerance=artifacts.proposed_compliance_within_tolerance,
         proposed_weights=(
             artifacts.optimization_result.weights
             if artifacts.optimization_result is not None

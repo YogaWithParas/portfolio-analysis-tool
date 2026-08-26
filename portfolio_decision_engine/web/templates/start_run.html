@@ -8,15 +8,22 @@
 <body>
   <h1>Start a run</h1>
   <p>
-    Choose one of the three stored demonstration portfolios, or upload/paste
-    your own portfolio as CSV. Choose a mandate. Optionally set an as-of
-    date. Submit.
+    Choose one of the three built-in Reproducible Demo portfolios, or
+    upload/paste your own portfolio as CSV — including, if you like, the
+    labelled real-world example below. Choose a mandate. Optionally set an
+    as-of date. Submit.
   </p>
 
   <form action="/runs" method="post" enctype="multipart/form-data">
 
     <fieldset>
-      <legend>Portfolio source — fixture</legend>
+      <legend>Portfolio source — Reproducible Demo (REPRODUCIBLE SYNTHETIC DEMONSTRATION)</legend>
+      <p>
+        These three built-in portfolios use fabricated, synthetic tickers
+        with deterministic, reproducible price histories — not real
+        companies and not real market data. Every run against one of them
+        produces the identical result every time.
+      </p>
       {% for fixture in fixtures %}
       <div>
         <label>
@@ -39,6 +46,25 @@
         <textarea id="csv_text" name="csv_text" rows="6" cols="60"
           placeholder="ticker,weight&#10;AAA,0.5&#10;BBB,0.5"></textarea>
       </p>
+      <div class="start-run__real-world-example">
+        <h3>A real-world example</h3>
+        <p>
+          Five widely-recognized, real public companies — Apple Inc.
+          (AAPL), Microsoft Corporation (MSFT), Amazon.com, Inc. (AMZN),
+          Alphabet Inc. (GOOGL) and NVIDIA Corporation (NVDA) — distinct
+          from the synthetic Reproducible Demo portfolios above. This
+          example fetches real, live market data, not a Reproducible Demo.
+          <a href="/static/examples/real-world-portfolio.csv" download>Download the sample CSV</a>
+          and paste or upload it above to run it.
+        </p>
+        <pre><code>ticker,weight
+AAPL,0.25
+MSFT,0.25
+AMZN,0.20
+GOOGL,0.15
+NVDA,0.15
+</code></pre>
+      </div>
     </fieldset>
 
     <fieldset>

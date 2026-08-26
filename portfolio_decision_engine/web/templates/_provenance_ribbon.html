@@ -79,6 +79,25 @@
   measured-value/threshold breakdown `RunRecord` does not carry (that
   finer-grained view is ticket 6.7's own scope, per this ticket's own
   coordinator-set instructions).
+
+  --- Design: ticket 6.13b item 5 -- compact summary first, detail second --
+
+  IMPLEMENTATION_STATE.md Known Item 29 ("ticket 6.13b"), item 5:
+  "Simplify provenance presentation. Show a compact data-quality summary
+  first and move per-ticker/full provenance into secondary detail."
+  Below, the check summary (VALIDATE's own PASS/WARN/FAIL sentence) is
+  rendered FIRST, as the compact headline this section exists to answer
+  ("can this run's data be trusted?"); the source/convention/as-of/
+  window/observation-count block and the full per-ticker coverage table
+  are rendered SECOND, inside a `provenance-ribbon__detail` container
+  `web/static/style.css` styles as secondary reference material. Every
+  literal fact/label/class name this partial rendered before this
+  ticket is unchanged -- only the order, and the addition of the
+  `provenance-ribbon__detail` wrapper and a `Security` column (item 10;
+  `web/security_names.py`'s `security_name`, registered as a Jinja
+  global by `api/app.py`) on the per-ticker table -- so every existing
+  assertion in `tests/test_provenance_ribbon.py` (all of which check for
+  the presence of specific text, never its position) continues to hold.
 #}
 <div class="provenance-ribbon">
   <h2>Data &amp; provenance</h2>
@@ -94,69 +113,6 @@
     {% set semantic = record.provenance.semantic -%}
     {% set observation_count_proxy = semantic.coverage | map(attribute="observation_count") | max -%}
 
-    <dl class="provenance-ribbon__summary">
-      <dt>Source</dt>
-      <dd>{{ semantic.provider_name }}</dd>
-
-      <dt>Adjustment convention</dt>
-      <dd>{{ semantic.adjustment_convention_id }}</dd>
-
-      <dt>As-of</dt>
-      <dd>{{ semantic.as_of }}</dd>
-
-      <dt>Window</dt>
-      <dd>{{ semantic.aligned_start }} to {{ semantic.aligned_end }}</dd>
-
-      <dt>Observation count</dt>
-      <dd>{{ observation_count_proxy }} obs (largest single ticker's own observation count across the aligned window)</dd>
-    </dl>
-
-    <h3>Per-ticker available history</h3>
-    <table class="provenance-ribbon__coverage">
-      <thead>
-        <tr>
-          <th>Ticker</th>
-          <th>First observation</th>
-          <th>Last observation</th>
-          <th>Observation count</th>
-          <th>Coverage ratio</th>
-          <th>Notes</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for tc in semantic.coverage -%}
-          <tr>
-            <td>{{ tc.ticker }}</td>
-            <td>{{ tc.first_observation }}</td>
-            <td>{{ tc.last_observation }}</td>
-            <td>{{ tc.observation_count }}</td>
-            <td>{{ "%.3f"|format(tc.coverage_ratio) }}</td>
-            <td>
-              {%- if tc.inception_within_lookback -%}inception within lookback{%- endif -%}
-              {%- if tc.inception_within_lookback and tc.coverage_ratio < 1.0 -%}; {%- endif -%}
-              {%- if tc.coverage_ratio < 1.0 -%}coverage below full ({{ "%.1f"|format(tc.coverage_ratio * 100) }}%){%- endif -%}
-            </td>
-          </tr>
-        {% endfor -%}
-      </tbody>
-    </table>
-
-    {% set notable = namespace(tickers=[]) -%}
-    {% for tc in semantic.coverage -%}
-      {% if tc.inception_within_lookback or tc.coverage_ratio < 1.0 -%}
-        {% set notable.tickers = notable.tickers + [tc] -%}
-      {%- endif %}
-    {% endfor -%}
-    {% if notable.tickers -%}
-      <p class="provenance-ribbon__notable">
-        Notable: {% for tc in notable.tickers -%}
-          {{ tc.ticker }} ({{ tc.observation_count }} obs, {{ tc.first_observation }} to {{ tc.last_observation }}, {{ "%.1f"|format(tc.coverage_ratio * 100) }}% coverage{% if tc.inception_within_lookback %}, inception within lookback{% endif %})
-          {%- if not loop.last %}, {% endif -%}
-        {% endfor %}.
-      </p>
-    {%- endif %}
-
-    <h3>Check summary</h3>
     {% for stage in record.stages -%}
       {% if stage.stage.value == "VALIDATE" -%}
         <p class="provenance-ribbon__check-summary">
@@ -165,5 +121,73 @@
         </p>
       {%- endif %}
     {% endfor -%}
+
+    <details class="provenance-ribbon__detail" open>
+      <summary>Source, convention, window and per-ticker history (detail)</summary>
+
+      <dl class="provenance-ribbon__summary">
+        <dt>Source</dt>
+        <dd>{{ semantic.provider_name }}</dd>
+
+        <dt>Adjustment convention</dt>
+        <dd>{{ semantic.adjustment_convention_id }}</dd>
+
+        <dt>As-of</dt>
+        <dd>{{ semantic.as_of }}</dd>
+
+        <dt>Window</dt>
+        <dd>{{ semantic.aligned_start }} to {{ semantic.aligned_end }}</dd>
+
+        <dt>Observation count</dt>
+        <dd>{{ observation_count_proxy }} obs (largest single ticker's own observation count across the aligned window)</dd>
+      </dl>
+
+      <h3>Per-ticker available history</h3>
+      <table class="provenance-ribbon__coverage">
+        <thead>
+          <tr>
+            <th>Ticker</th>
+            <th>Security</th>
+            <th>First observation</th>
+            <th>Last observation</th>
+            <th>Observation count</th>
+            <th>Coverage ratio</th>
+            <th>Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for tc in semantic.coverage -%}
+            <tr>
+              <td>{{ tc.ticker }}</td>
+              <td>{{ security_name(tc.ticker) or "—" }}</td>
+              <td>{{ tc.first_observation }}</td>
+              <td>{{ tc.last_observation }}</td>
+              <td>{{ tc.observation_count }}</td>
+              <td>{{ "%.3f"|format(tc.coverage_ratio) }}</td>
+              <td>
+                {%- if tc.inception_within_lookback -%}inception within lookback{%- endif -%}
+                {%- if tc.inception_within_lookback and tc.coverage_ratio < 1.0 -%}; {%- endif -%}
+                {%- if tc.coverage_ratio < 1.0 -%}coverage below full ({{ "%.1f"|format(tc.coverage_ratio * 100) }}%){%- endif -%}
+              </td>
+            </tr>
+          {% endfor -%}
+        </tbody>
+      </table>
+
+      {% set notable = namespace(tickers=[]) -%}
+      {% for tc in semantic.coverage -%}
+        {% if tc.inception_within_lookback or tc.coverage_ratio < 1.0 -%}
+          {% set notable.tickers = notable.tickers + [tc] -%}
+        {%- endif %}
+      {% endfor -%}
+      {% if notable.tickers -%}
+        <p class="provenance-ribbon__notable">
+          Notable: {% for tc in notable.tickers -%}
+            {{ tc.ticker }} ({{ tc.observation_count }} obs, {{ tc.first_observation }} to {{ tc.last_observation }}, {{ "%.1f"|format(tc.coverage_ratio * 100) }}% coverage{% if tc.inception_within_lookback %}, inception within lookback{% endif %})
+            {%- if not loop.last %}, {% endif -%}
+          {% endfor %}.
+        </p>
+      {%- endif %}
+    </details>
   {%- endif %}
 </div>

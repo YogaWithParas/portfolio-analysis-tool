@@ -62,6 +62,37 @@
   `record.results.comparison is none` and, when true, renders one honest
   sentence naming the halting stage -- no metrics table, no per-holding
   table, no fabricated weights or contributions in their place.
+
+  --- Design: ticket 6.13b items 6/8/10 ------------------------------------
+
+  IMPLEMENTATION_STATE.md Known Item 29 ("ticket 6.13b"): item 6
+  ("Improve Current vs Proposed visual hierarchy") and item 8 ("Demote
+  detailed risk-contribution and audit tables below the decision story.
+  Do not remove them.") are addressed by wrapping the granular
+  per-holding "Risk contribution vs. weight" table in a `<details>`
+  element (`comparison__holdings-detail`) below the portfolio-level
+  metrics table, which stays directly visible -- the table's own content
+  (every literal label, including the "(no register convention)"
+  disclosures `tests/test_result_view.py` asserts on) is unchanged, only
+  its position/prominence. Item 10 (human-readable security names) adds
+  one `Security` column to that table, via `web/security_names.py`'s
+  `security_name` (registered as a Jinja global by `api/app.py`) -- `""`
+  for an unrecognized ticker, never a guessed name.
+
+  --- Design: ticket 6.13b item 4 -- de-emphasized convention labels ------
+
+  Item 4's own explicit list names `RET_ARITH_ANN`/`VOL_ANN`/
+  "no register convention" among the internal implementation terminology
+  to de-emphasize in the primary UI. AC-9 (BUILD_BACKLOG.md ticket 6.6,
+  read directly this session: "Every number carries its convention
+  label") is a frozen, earlier acceptance criterion this ticket cannot
+  remove -- so every convention id/"(no register convention)" label
+  below stays genuinely present and genuinely readable, wrapped in a
+  `convention-label` span `web/static/style.css` renders smaller and
+  muted, never removed. Each span wraps a whole, already-established
+  literal (e.g. "Expected return (RET_ARITH_ANN)"), never inserted
+  mid-string, so every existing `tests/test_result_view.py` substring
+  assertion for this exact text continues to find it unbroken.
 #}
 <div class="comparison">
   <h2>Current vs. proposed</h2>
@@ -87,28 +118,28 @@
       </thead>
       <tbody>
         <tr>
-          <td>Expected return ({{ comparison.current_expected_return.convention.id }})</td>
+          <td><span class="convention-label">Expected return ({{ comparison.current_expected_return.convention.id }})</span></td>
           <td>{{ "%.2f"|format(comparison.current_expected_return.value * 100) }}%</td>
           <td>{{ "%.2f"|format(comparison.proposed_expected_return.value * 100) }}%</td>
           <td>{{ "%+.2f"|format(comparison.delta_expected_return * 100) }}%</td>
         </tr>
         <tr>
-          <td>Volatility ({{ comparison.current_volatility.convention.id }})</td>
+          <td><span class="convention-label">Volatility ({{ comparison.current_volatility.convention.id }})</span></td>
           <td>{{ "%.2f"|format(comparison.current_volatility.value * 100) }}%</td>
           <td>{{ "%.2f"|format(comparison.proposed_volatility.value * 100) }}%</td>
           <td>{{ "%+.2f"|format(comparison.delta_volatility * 100) }}%</td>
         </tr>
         <tr>
           <td>
-            Sharpe ({{ comparison.current_sharpe.convention.id }}; risk-free rate
-            {{ "%.2f"|format(comparison.current_sharpe.risk_free_rate * 100) }}%)
+            <span class="convention-label">Sharpe ({{ comparison.current_sharpe.convention.id }}; risk-free rate
+            {{ "%.2f"|format(comparison.current_sharpe.risk_free_rate * 100) }}%)</span>
           </td>
           <td>{{ "%.2f"|format(comparison.current_sharpe.value) }}</td>
           <td>{{ "%.2f"|format(comparison.proposed_sharpe.value) }}</td>
           <td>{{ "%+.2f"|format(comparison.delta_sharpe) }}</td>
         </tr>
         <tr>
-          <td>Effective N (no register convention)</td>
+          <td><span class="convention-label">Effective N (no register convention)</span></td>
           <td>{{ "%.2f"|format(comparison.current_concentration.effective_n) }}</td>
           <td>{{ "%.2f"|format(comparison.proposed_concentration.effective_n) }}</td>
           <td>{{ "%+.2f"|format(comparison.delta_effective_n) }}</td>
@@ -116,32 +147,36 @@
       </tbody>
     </table>
 
-    <h3>Risk contribution vs. weight, per holding</h3>
-    <table class="comparison__holdings">
-      <thead>
-        <tr>
-          <th>Ticker</th>
-          <th>Current weight (no register convention)</th>
-          <th>Current risk share (no register convention)</th>
-          <th>Proposed weight (no register convention)</th>
-          <th>Proposed risk share (no register convention)</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for trade in comparison.trade_list.trades -%}
-          {% set current_contribution = comparison.current_risk_contribution[trade.ticker] -%}
-          {% set proposed_contribution = comparison.proposed_risk_contribution[trade.ticker] -%}
-          {% set current_risk_share = current_contribution / comparison.current_volatility.value -%}
-          {% set proposed_risk_share = proposed_contribution / comparison.proposed_volatility.value -%}
+    <details class="comparison__holdings-detail">
+      <summary>Risk contribution vs. weight, per holding</summary>
+      <table class="comparison__holdings">
+        <thead>
           <tr>
-            <td>{{ trade.ticker }}</td>
-            <td>{{ "%.2f"|format(trade.current_weight * 100) }}%</td>
-            <td>{{ "%.2f"|format(current_risk_share * 100) }}%</td>
-            <td>{{ "%.2f"|format(trade.proposed_weight * 100) }}%</td>
-            <td>{{ "%.2f"|format(proposed_risk_share * 100) }}%</td>
+            <th>Ticker</th>
+            <th>Security</th>
+            <th>Current weight (no register convention)</th>
+            <th>Current risk share (no register convention)</th>
+            <th>Proposed weight (no register convention)</th>
+            <th>Proposed risk share (no register convention)</th>
           </tr>
-        {% endfor -%}
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          {% for trade in comparison.trade_list.trades -%}
+            {% set current_contribution = comparison.current_risk_contribution[trade.ticker] -%}
+            {% set proposed_contribution = comparison.proposed_risk_contribution[trade.ticker] -%}
+            {% set current_risk_share = current_contribution / comparison.current_volatility.value -%}
+            {% set proposed_risk_share = proposed_contribution / comparison.proposed_volatility.value -%}
+            <tr>
+              <td>{{ trade.ticker }}</td>
+              <td>{{ security_name(trade.ticker) or "—" }}</td>
+              <td>{{ "%.2f"|format(trade.current_weight * 100) }}%</td>
+              <td>{{ "%.2f"|format(current_risk_share * 100) }}%</td>
+              <td>{{ "%.2f"|format(trade.proposed_weight * 100) }}%</td>
+              <td>{{ "%.2f"|format(proposed_risk_share * 100) }}%</td>
+            </tr>
+          {% endfor -%}
+        </tbody>
+      </table>
+    </details>
   {%- endif %}
 </div>

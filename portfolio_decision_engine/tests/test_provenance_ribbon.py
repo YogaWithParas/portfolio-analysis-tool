@@ -54,11 +54,17 @@ from portfolio_decision_engine.adapters.fixtures import FixtureProvider
 from portfolio_decision_engine.domain.optimizer import Objective
 from portfolio_decision_engine.pipeline.context import RunRecord, StageName, build_run_record
 from portfolio_decision_engine.pipeline.stages import run_full_pipeline
+from portfolio_decision_engine.web.template_helpers import register_template_globals
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "web" / "templates"
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
 
 _ENV = jinja2.Environment(loader=jinja2.FileSystemLoader(str(TEMPLATES_DIR)), autoescape=True)
+# IMPLEMENTATION_STATE.md Known Item 29 ("ticket 6.13b") -- _provenance_ribbon.html now calls
+# the `security_name` Jinja global directly (see web/template_helpers.py's own module
+# docstring for why this exact registration call is duplicated here rather than
+# reimplemented).
+register_template_globals(_ENV)
 
 
 def _render_ribbon(record: RunRecord) -> str:

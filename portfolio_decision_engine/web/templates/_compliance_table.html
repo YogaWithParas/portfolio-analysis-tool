@@ -51,6 +51,56 @@
   collapsing a wildcard rule's many measured values down to only the
   worst offender -- mirroring that same "never silently drop" discipline
   the type's own docstring states.
+
+  --- Design: ticket 6.13b item 3 -- solver-tolerance-only BREACH wording -
+
+  IMPLEMENTATION_STATE.md Known Item 29 ("ticket 6.13b"), item 3: "Fix
+  the proposed-compliance presentation inconsistency: genuine violations
+  remain BREACH; solver-tolerance-only numerical excess is presented as
+  COMPLIANT / PASS WITHIN SOLVER TOLERANCE. Preserve raw measured values
+  in audit detail. Do not weaken the strict mandate evaluator."
+
+  `domain/mandate.py`'s `RuleStatus` (`PASS`/`BREACH`, strictly binary)
+  is NOT touched by this ticket -- `evaluation.status.value` below is
+  rendered exactly as before (every existing `tests/test_result_view.py`
+  assertion that checks for the literal string `"BREACH"`/`"PASS"`
+  continues to find it, unweakened). The ONLY addition, for the PROPOSED
+  portfolio's table alone (never the current portfolio's, since there is
+  no solver involved in evaluating a human-supplied current portfolio --
+  the tolerance concept is specifically about SLSQP's own floating-point
+  residue), is a second, tolerance-aware label shown ALONGSIDE the raw
+  `BREACH` badge, plus the per-ticker `excess = |measured - limit|` this
+  ticket's own instructions ask to preserve.
+
+  `record.results.proposed_compliance_within_tolerance` --
+  `pipeline/context.py`'s own new field, sourced from `pipeline/
+  stages.py`'s `RunArtifacts.proposed_compliance_within_tolerance` (see
+  that field's own docstring) -- is `True` only when `_stage_compare`
+  itself already confirmed every breach `proposed_compliance` carries
+  has a measured excess within its own `_COMPLIANCE_TOLERANCE`; this
+  partial never invents a second, independently-typed tolerance value
+  -- it reads that already-computed verdict, and simply chooses
+  different display wording for a `BREACH` row when it is `True`. (As a
+  structural consequence of how `_stage_compare` is written -- read
+  directly this session -- a `proposed_compliance` report is only ever
+  populated on `RunRecord` in the first place when every breach it
+  carries, if any, is already within that tolerance; a genuine
+  violation instead halts the run at COMPARE, before any
+  `proposed_compliance` report reaches this template at all. This
+  partial's tolerance branch is therefore honest, not merely
+  optimistic — but is still gated on the real field, never applied
+  unconditionally, so the branch remains correct even if that upstream
+  invariant is ever revisited.)
+
+  --- Design: ticket 6.13b item 4 -- de-emphasized convention labels ------
+
+  Same treatment `_comparison.html`'s/`_trade_list.html`'s own "Design:
+  ticket 6.13b item 4" sections document: "(no register convention)"
+  stays genuinely present (AC-9's own "every number carries its
+  convention label" -- a frozen earlier acceptance criterion this ticket
+  may not remove) but wrapped whole, never mid-string, in a
+  `convention-label` span `web/static/style.css` renders smaller and
+  muted.
 #}
 <div class="compliance">
   <h2>Mandate compliance</h2>
@@ -72,9 +122,9 @@
       <thead>
         <tr>
           <th>Rule</th>
-          <th>Limit (no register convention)</th>
+          <th><span class="convention-label">Limit (no register convention)</span></th>
           <th>Status</th>
-          <th>Measured value(s) (no register convention)</th>
+          <th><span class="convention-label">Measured value(s) (no register convention)</span></th>
         </tr>
       </thead>
       <tbody>
@@ -111,20 +161,31 @@
       <thead>
         <tr>
           <th>Rule</th>
-          <th>Limit (no register convention)</th>
+          <th><span class="convention-label">Limit (no register convention)</span></th>
           <th>Status</th>
-          <th>Measured value(s) (no register convention)</th>
+          <th><span class="convention-label">Measured value(s) (no register convention)</span></th>
         </tr>
       </thead>
       <tbody>
         {% for evaluation in proposed_compliance.evaluations -%}
+          {% set is_tolerance_breach = evaluation.status.value == "BREACH" and record.results.proposed_compliance_within_tolerance -%}
           <tr>
             <td>{{ evaluation.rule_id }}</td>
             <td>{{ "%.2f"|format(evaluation.limit * 100) }}%</td>
-            <td class="status status--{{ evaluation.status.value|lower }}">{{ evaluation.status.value }}</td>
+            <td class="status status--{{ evaluation.status.value|lower }}">
+              {{ evaluation.status.value }}
+              {%- if is_tolerance_breach %}
+                <br>
+                <span class="status status--pass-tolerance" title="Raw evaluator status: BREACH. The measured excess over the mandate limit is within this run's own post-solve solver tolerance, so it is not a genuine mandate violation.">COMPLIANT — PASS WITHIN SOLVER TOLERANCE</span>
+              {%- endif %}
+            </td>
             <td>
               {% for ticker in evaluation.measured_value.keys() | sort -%}
-                {{ ticker }}: {{ "%.2f"|format(evaluation.measured_value[ticker] * 100) }}%{% if not loop.last %}, {% endif -%}
+                {{ ticker }}: {{ "%.2f"|format(evaluation.measured_value[ticker] * 100) }}%
+                {%- if is_tolerance_breach and ticker in evaluation.affected_tickers %}
+                  (audit: excess {{ "%.6f"|format((evaluation.measured_value[ticker] - evaluation.limit) | abs) }} over limit, within solver tolerance)
+                {%- endif -%}
+                {% if not loop.last %}, {% endif -%}
               {% endfor -%}
             </td>
           </tr>

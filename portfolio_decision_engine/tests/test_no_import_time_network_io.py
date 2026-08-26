@@ -184,6 +184,19 @@ def _call_root_name(call: ast.Call) -> str | None:
 # reach the network. A banned name (e.g. "YFinanceProvider",
 # "run_full_pipeline", "load_mandate", or any yfinance/requests/urllib
 # symbol) deliberately does not appear here.
+#
+# IMPLEMENTATION_STATE.md Known Item 29 ("ticket 6.13b") added one more
+# genuine module-level call: `register_template_globals(templates.env)`
+# (immediately after `templates = Jinja2Templates(...)` is constructed).
+# `web/template_helpers.py`'s own module docstring (read directly this
+# session) is explicit that the function it defines "performs [no]
+# network I/O ... of its own" -- it only assigns a handful of pure,
+# already-imported Python functions (`web/security_names.py`'s
+# `security_name`/`is_recognized_synthetic_ticker`/
+# `all_tickers_are_recognized_synthetic`, themselves a plain hand-
+# maintained `dict` lookup with no network call, per that module's own
+# docstring) onto `env.globals`. Added here, deliberately and visibly,
+# per this allowlist's own stated update mechanism.
 ALLOWED_MODULE_LEVEL_CALL_ROOTS = frozenset(
     {
         "FastAPI",
@@ -196,6 +209,7 @@ ALLOWED_MODULE_LEVEL_CALL_ROOTS = frozenset(
         "timedelta",
         "Form",
         "File",
+        "register_template_globals",
     }
 )
 

@@ -322,6 +322,20 @@ deliverable -- a multi-stage build, non-root user, no `--reload`, `PORT`
 read from the environment with a sane default -- see that file's own
 comments for the full design; nothing in this module changes to support
 it beyond the two points above.
+
+--- Ticket 6.13b (UI/UX polish pass) -----------------------------------------
+
+IMPLEMENTATION_STATE.md Known Item 29: a UI/UX polish pass inserted
+between backlog tickets 6.13 and 6.14, since BUILD_BACKLOG.md itself is
+frozen and does not contain this ticket. This module's only change is
+route/view-model wiring: `register_template_globals(templates.env)`
+(below, immediately after `templates` is constructed) registers a small
+set of presentation-only Jinja globals (`web/template_helpers.py`) every
+touched partial calls directly -- a ticker-to-security-name lookup
+(`web/security_names.py`, a local, hand-maintained `dict`, no network
+call) and a helper that tests whether every ticker in a run's holdings is
+one of this codebase's own committed synthetic fixture tickers. No route
+body, schema, or domain/pipeline call site in this module changes.
 """
 
 from __future__ import annotations
@@ -356,6 +370,7 @@ from portfolio_decision_engine.pipeline.context import (
     run_record_to_json_dict,
 )
 from portfolio_decision_engine.pipeline.stages import FullRunResult, run_full_pipeline
+from portfolio_decision_engine.web.template_helpers import register_template_globals
 
 app = FastAPI(title="Portfolio Decision Engine", debug=False)
 
@@ -368,6 +383,15 @@ TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "web" / "templates"
 STATIC_DIR = Path(__file__).resolve().parent.parent / "web" / "static"
 
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+# IMPLEMENTATION_STATE.md Known Item 29 ("ticket 6.13b") -- the Jinja
+# globals `_provenance_ribbon.html`/`_comparison.html`/`_trade_list.html`/
+# `_decision_summary.html` call directly (`security_name`,
+# `all_tickers_are_recognized_synthetic`) -- see `web/template_helpers.py`'s
+# own module docstring for why this same registration call is duplicated
+# (never re-implemented) in each of those partials' own dedicated test
+# files.
+register_template_globals(templates.env)
 
 # BUILD_BACKLOG.md ticket 6.11 -- the one hand-written stylesheet
 # (`web/static/style.css`) every full-page template links to as
