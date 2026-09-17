@@ -145,6 +145,17 @@ The credibility concern 0.1 existed to address is handled by the new `README.md`
 
 ---
 
+## Manual maintenance note (outside the ticket flow)
+
+**2026-09-17 — Not a ticket. Done directly by the human operator's own engineering work, outside the builder/reviewer/coordinator loop, following an external blind code review.** Two items long-flagged in this file as no agent in this harness could act on them:
+
+1. All 13 accumulated untracked scratch files (the `_tmp_*`/`_scratch_*` files tracked across Known Items 6/10/17/20, plus the stray empty `portfolio_decision_engine/fixtures/sample-broken-data/__init__.py`) were deleted. Verified afterward: `ruff check` clean, `mypy --no-incremental` clean, `pytest -q --no-cov` still 980 passed — unchanged from the pre-cleanup baseline, confirming none were load-bearing.
+2. `Dockerfile`'s `CMD` (flagged non-blocking in Known Item 27) was changed to exec form (`"exec uvicorn ..."`) so `SIGTERM` reaches `uvicorn` as PID 1 directly. Verified with a real local `docker build` + `docker run` (the first actual Docker execution of this Dockerfile in this project's history — Known Item 27 noted `docker` was blocked in every prior harness session): `/health` returned `{"status":"ok"}`, and `docker stop` completed in ~3s, not the full 10s default timeout.
+
+No ticket number assigned; not routed through `ticket-builder`/`ticket-reviewer`. Recorded here for continuity if the coordinator loop resumes.
+
+---
+
 ## Known items for the coordinator
 
 **1 — `.gitignore` inherited-from-V1 exclusion problem — RESOLVED by ticket 0.2.**

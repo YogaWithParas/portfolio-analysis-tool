@@ -118,4 +118,4 @@ EXPOSE 8000
 # `tests/test_no_import_time_network_io.py`). `$PORT` is read from the
 # environment at container start (`sh -c` so the shell expands it), with
 # the sane default set above.
-CMD ["sh", "-c", "uvicorn portfolio_decision_engine.api.app:app --host 0.0.0.0 --port ${PORT}"]
+CMD ["sh", "-c", "exec uvicorn portfolio_decision_engine.api.app:app --host 0.0.0.0 --port ${PORT}"]
