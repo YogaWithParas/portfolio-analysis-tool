@@ -45,3 +45,7 @@ It was removed from the active working tree rather than kept in a `legacy/` fold
 ---
 
 Educational and portfolio project. Not investment advice.
+
+## Development roadmap
+
+See [Portfolio Analyst extension proposal](PORTFOLIO_ANALYST_PLAN.md) for the proposed upgrade and its acceptance criteria.
