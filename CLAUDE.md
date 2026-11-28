@@ -46,3 +46,7 @@ The harness also stops at the **Application Ready gate** and hands back to the h
 - One return convention on the risk/return plane; μ and Σ are computed once and passed by reference.
 - Report evidence, not confidence. No self-rating in agent output.
 - The README describes what exists, never what is planned.
+
+## Portfolio Analyst extension
+
+Read [PORTFOLIO_ANALYST_PLAN.md](PORTFOLIO_ANALYST_PLAN.md) when asked to plan or build the Portfolio Analyst Agent. It documents proposed post–Application Ready work. Follow the authoritative specs and backlog for implementation sequencing.
